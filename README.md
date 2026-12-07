@@ -28,7 +28,7 @@ Sample week in the image: Cycling 6h 15m / 118.4 mi (64%), Running 2h 20m / 15.2
 | DFRobot FireBeetle 2 ESP32-E (DFR0654) | Low-power board, USB-C. ~14 µA in deep sleep, ~83 mA for ~15 s while awake. Do not substitute a generic DevKit — its USB chip + LED + regulator idle at 5–10 mA and will drain AA batteries in weeks. |
 | Waveshare 7.5" e-paper V2, 800×480, black/white | Or Good Display GDEY075T7, same panel. Skip red / 7-color panels: slower refresh, more battery. |
 | DESPI-C02 adapter | Set the RESE switch to **0.47**. Waveshare HAT rev 2.2 / 2.3 is not recommended for this build. |
-| 3× AA holder + low-quiescent 3.3 V buck | 3× alkaline = 4.5 V. You need a buck (or LDO with very low quiescent current) to 3.3 V. See Power below. |
+| 3× AA holder + Schottky diode (1N5819) | 3× alkaline = 4.5 V into the FireBeetle VIN pin; the onboard regulator makes 3.3 V. The diode is optional but recommended — see Power below. |
 | Jumper wires | 8 wires for the display. |
 
 ### Wiring — DESPI-C02 to FireBeetle 2 ESP32-E
@@ -54,18 +54,32 @@ Full notes in [docs/wiring.md](docs/wiring.md).
 2. **No other LEDs.** Do not add a power LED. The e-paper keeps its image with no power at all, so there is nothing to indicate.
 3. **Hibernate before sleep.** The firmware calls `display.hibernate()` before `esp_deep_sleep_start()`. Do not remove that.
 
-## Power — 3× AA
+## Power — 3× AA into VIN
 
-3× AA alkaline in series is 4.5 V, about 2500 mAh. **Do not feed 4.5 V straight into the FireBeetle 3V3 pin.** Use a low-quiescent buck converter to 3.3 V (quiescent < 10 µA, e.g. a Pololu 3.3 V step-down), 3× AA holder → buck → FireBeetle 3V3 + GND.
+3× AA alkaline in series is 4.5 V, about 2500 mAh. Feed it straight to the FireBeetle **VIN** pin and let the onboard regulator do the job — no external buck needed. The onboard regulator is an RT9080 LDO with about 2 µA quiescent current and 0.31 V dropout at 600 mA, and VIN accepts 3.3–5.5 V, so 4.5 V is comfortably inside it.
 
-Rough budget, once-daily refresh:
-- Sleep: ~20–25 µA total (ESP32 + buck + hibernated panel) ≈ 0.6 mAh/day
+```
+3× AA (4.5 V) ──> Schottky diode ──> FireBeetle VIN + GND
+                                     (onboard LDO → 3.3 V)
+                                     3V3 pin → DESPI-C02
+```
+
+**Do not feed 4.5 V straight into the FireBeetle 3V3 pin.** 3V3 is the regulator's output, not an input — 4.5 V there will damage the board. VIN is the input.
+
+**Schottky diode (recommended):** a 1N5819 (through-hole) or SS14 (SMD) in series with the pack, anode to the pack's + lead, cathode to VIN. Its job is to block USB 5 V from backfeeding into the alkaline cells — see the warning below. It drops ~0.2–0.3 V at wake currents and ~0.1 V in sleep, so the pack reads ~4.2 V at VIN when fresh, and the dropout floor moves from ~3.5 V pack to ~3.8 V pack, costing a little runtime. The alternative is a slide switch in the battery lead instead of the diode: zero voltage drop, but you have to remember to switch it off before plugging in USB.
+
+**⚠ USB + battery warning:** never plug USB in while the AA pack is connected unless the diode is fitted. USB is 5 V and the pack is 4.5 V, so without the diode USB can push current backwards into the alkaline cells. Alkalines are not rechargeable — charging current can make them leak, heat up, or rupture. With the diode fitted, USB and battery can coexist (USB wins, the diode blocks reverse current), but the simplest safe rule is still to disconnect the pack whenever you flash over USB. Also never use 4× AA: four fresh cells are 6 V, over the 5.5 V VIN limit.
+
+**Alternative — external buck:** a low-quiescent buck converter (quiescent < 10 µA, e.g. a Pololu 3.3 V step-down) from the pack to the FireBeetle 3V3 pin works too, and wastes less power as heat while awake. It has the same ~3.5 V pack dropout floor as the LDO, so usable capacity is about the same. The VIN route above is simpler and needs one less part, which is why it is the primary plan.
+
+Rough budget, twice-daily refresh:
+- Sleep: ~15–20 µA total (ESP32 ~13 µA + LDO ~2 µA + hibernated panel) ≈ 0.5 mAh/day
 - Wake: ~25 s at ~100 mA for Wi-Fi + Garmin + full refresh ≈ 0.7 mAh per refresh, twice a day ≈ 1.4 mAh/day
 - Total: ~2.0 mAh/day
 
-In practice, with self-discharge, cold, and Wi-Fi retries, expect 6–12 months on a set of alkalines. For reference, the same board + panel runs 6–12 months on a 5000 mAh LiPo at 30-minute refresh, so twice-daily is much easier on battery.
+In practice, with self-discharge, cold, and Wi-Fi retries, expect 2–3 years on a set of alkalines. For reference, the same board + panel on 4× AAA (about 6.6 Wh, roughly half the usable energy of 3× AA) runs about 2 years, so 3× AA at ~1.5× the usable energy lasting longer is consistent. Lithium AAs hold their voltage flatter than alkalines and do better in the cold, if you want the best case.
 
-There is no battery-percentage readout in this build, by design: a buck holds 3.3 V constant until the AAs are nearly dead, so a voltage reading would read “full” until it suddenly is not. If you want a low-battery warning, use a buck with a low-battery / power-good output and wire it to a GPIO.
+There is no battery-percentage readout in this build, by design: the regulator holds 3.3 V constant until the AAs are nearly dead, so a voltage reading would read “full” until it suddenly is not.
 
 ## Setup — VS Code + PlatformIO
 
@@ -302,7 +316,7 @@ curl -H "X-Relay-Token: <your-relay-token>" "https://garmin-epd-relay.<your-subd
 | Totals look low / empty week | The search only returns activities that started between Sunday and today (local dates). Activities recorded on a device that has not synced to Garmin Connect yet are not in the API at all. |
 | Z2 shows `--` | No power meter on those rides, or no power zones set in Garmin Connect. Zone 2 here is Garmin's power zones, not Strava's, so the numbers can differ slightly from what Strava used to show. |
 | Upload fails | Board is in deep sleep. Hold BOOT, tap RST, release BOOT, upload. |
-| Short battery life | Generic DevKit, an added LED, or a buck with high quiescent current. See Power above. |
+| Short battery life | Generic DevKit, an added LED, or a regulator with high quiescent current. See Power above. |
 
 ## Files
 
