@@ -890,16 +890,24 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     gfx.drawCircle(px, py, pr, GxEPD_BLACK);
     gfx.drawCircle(px, py, prIn, GxEPD_BLACK);
   } else {
+    // Empty week: the open ring stays (Greg likes it), but there is
+    // no "No rides" text on it any more.
     gfx.drawCircle(px, py, pr, GxEPD_BLACK);
     gfx.drawCircle(px, py, prIn, GxEPD_BLACK);
-    gfx.setFont(&FreeSans9pt7b);
-    gfx.setCursor(px - 28, py + 4); gfx.print("No rides");
   }
 
   // Legend, right of the pie: one compact 9pt line per sport, so
   // even four sports fit in the pie's height. The old two-line
   // rows (42px each) ran past the panel.
+  // How many legend rows this week has (sports with time). With 3+
+  // rows the top-aligned start already sits centred on the donut;
+  // with 1-2 rows it leaves a gap at the bottom, so centre the
+  // short group on the donut instead (rows are 20px, so the group
+  // is rowCount*20 tall and starts rowCount*10 above the centre).
+  int rowCount = (stats.swimSec > 0) + (stats.rideSec > 0) +
+                 (stats.runSec > 0) + (stats.otherSec > 0);
   int lx = px + pr + 14, ly = pieTop + 6;
+  if (rowCount == 1 || rowCount == 2) ly = py - rowCount * 10;
   gfx.setFont(&FreeSans9pt7b);
   // Column edges for the legend numbers, measured from the widest
   // plausible field in each column. Every row's time is right-
@@ -953,9 +961,15 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   if (stats.runSec > 0) legendRow(1, "Run", stats.runSec, stats.runDistM);
   if (stats.otherSec > 0) legendRow(3, "Other", stats.otherSec, 0);
   if (total == 0) {
+    // Empty week: the message sits right-aligned to the panel
+    // edge (not hugging the donut) and vertically centred on the
+    // donut, the same centring the 1-2 row legend gets above.
     gfx.setFont(&FreeSans9pt7b);
-    gfx.setCursor(lx, ly + 9);
-    gfx.print("No activities yet this week.");
+    const char* msg = "No activities yet this week.";
+    int16_t mbx, mby; uint16_t mbw, mbh;
+    gfx.getTextBounds(msg, 0, 0, &mbx, &mby, &mbw, &mbh);
+    gfx.setCursor(pctEdge - mbw, py + 4);
+    gfx.print(msg);
   }
   // No footer note here either — the pie is by moving time and
   // the values are all for this week; the note just crowded the
