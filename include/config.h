@@ -42,6 +42,24 @@
 //   All of these are safe, non-strapping header pins. Check your own
 //   board's silkscreen first — "Supermini" is a generic third-party
 //   format, not an official Espressif board, and variants differ.
+//
+// ezsbc ESP32, Portal calendar hardware (BOARD_EZSBC_PORTAL, env
+// ezsbc_portal) — test build for validating the printed frame with
+// the Portal panel + adapter + ezsbc + 4x AAA. Panel is the older
+// GDEW075T7 (EK79655), so main.cpp uses the GxEPD2_750_T7 driver
+// for this env. Pins are the Portal firmware's (HSPI in that code;
+// here they are passed to the default SPI bus, which the ESP32
+// GPIO matrix allows):
+//   DESPI-C02 BUSY -> GPIO 27
+//   DESPI-C02 RES  -> GPIO 33
+//   DESPI-C02 D/C  -> GPIO 23
+//   DESPI-C02 CS   -> GPIO 15
+//   DESPI-C02 SCK  -> GPIO 14
+//   DESPI-C02 SDI  -> GPIO 13 (MOSI)
+//   DESPI-C02 GND  -> GND
+//   DESPI-C02 3.3V -> 3V3
+//   Panel power (driver board Rev2.3) -> GPIO 32, HIGH to power the
+//   panel, LOW to cut it. main.cpp drives it around display use.
 #ifdef BOARD_ESP32S3_SUPERMINI
 #define EPD_CS_PIN 10
 #define EPD_DC_PIN 2
@@ -49,6 +67,14 @@
 #define EPD_BUSY_PIN 5
 #define EPD_SCK_PIN 12
 #define EPD_MOSI_PIN 11
+#elif defined(BOARD_EZSBC_PORTAL)
+#define EPD_CS_PIN 15
+#define EPD_DC_PIN 23
+#define EPD_RST_PIN 33
+#define EPD_BUSY_PIN 27
+#define EPD_SCK_PIN 14
+#define EPD_MOSI_PIN 13
+#define EPD_PWR_PIN 32
 #else
 #define EPD_CS_PIN 13
 #define EPD_DC_PIN 22
@@ -111,7 +137,15 @@
 // panel is wired and you want both the panel and the web page.
 #define WEB_PREVIEW_ENABLED 1
 #define WEB_PREVIEW_AP_SSID "garmin-epd"
+#ifdef BOARD_EZSBC_PORTAL
+// Test build (Portal hardware, frame validation): draw to the panel
+// in preview mode, so the frame test shows the image on real glass
+// while the web page stays up over USB. For battery-mode testing
+// on this board, set WEB_PREVIEW_ENABLED to 0 instead.
+#define WEB_PREVIEW_DRAW_EPAPER 1
+#else
 #define WEB_PREVIEW_DRAW_EPAPER 0
+#endif
 
 // ---------- Power ----------
 // Wake, fetch, draw, hibernate, then deep sleep until the next

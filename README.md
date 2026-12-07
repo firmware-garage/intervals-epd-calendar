@@ -215,6 +215,38 @@ What changes in the `esp32s3_supermini` env (see `platformio.ini` and `include/c
 
 Check your own board's silkscreen first — "Supermini" is a generic third-party format, and flash, PSRAM, LED, and regulator details vary by seller.
 
+## Portal hardware test build
+
+A third env, `ezsbc_portal`, runs the same firmware on the Portal calendar hardware (ezsbc ESP32 + GDEW075T7 panel + driver board + 4x AAA), to validate the printed frame with that panel, adapter, and power setup at the same time. It is a test build, not the daily build:
+
+```bash
+pio run -e ezsbc_portal
+pio run -t upload -e ezsbc_portal
+```
+
+What changes in the `ezsbc_portal` env (see `platformio.ini` and `include/config.h`):
+
+- **Board:** `esp32dev` with `huge_app.csv` partitions, as in the Portal project. Same ESP32 chip family as the FireBeetle env.
+- **Panel:** the Portal panel is the older GDEW075T7 (EK79655), so this env uses the `GxEPD2_750_T7` driver instead of the GDEY075T7 one.
+- **Pins:** the Portal wiring, not the FireBeetle wiring:
+
+| DESPI-C02 | ezsbc ESP32 (Portal) |
+|---|---|
+| BUSY | GPIO 27 |
+| RES | GPIO 33 |
+| D/C | GPIO 23 |
+| CS | GPIO 15 |
+| SCK | GPIO 14 |
+| SDI (MOSI) | GPIO 13 |
+| GND | GND |
+| 3.3V | 3V3 |
+
+- **Panel power:** the Portal driver board (Rev2.3) gates panel power on GPIO 32. The firmware drives it HIGH before display init and LOW after hibernate, mirroring the Portal firmware.
+- **Preview:** `WEB_PREVIEW_DRAW_EPAPER` is 1 for this env, so the panel draws in preview mode while the web page stays up over USB. For battery-mode testing on this board, set `WEB_PREVIEW_ENABLED` to 0 in `include/config.h`.
+- **Frame:** the printable frame is the rushabhcodes `usb-c-e-paper-display` enclosure on tscircuit (182.2 x 137.2 x 18.0 mm + 15° cradle), cloned with `tsci clone rushabhcodes/usb-c-e-paper-display`. It was built for a different controller board and has not been printed or fitted yet — first print is a test fit. The glass pocket and flex return already match this panel; the carrier posts and USB cutout are for the other board. A tripod mount off the back is a post-print fabrication job. The 4x AAA pack does not fit inside the 18 mm frame — wire it in externally for the test.
+
+Flashing this env wipes the Portal firmware. Re-flash the Portal repo to restore it. Battery-life results on the ezsbc board do not transfer to the FireBeetle build — its sleep current is different.
+
 ## Garmin setup
 
 This build uses Garmin's **Personal API** — free, for one person's own

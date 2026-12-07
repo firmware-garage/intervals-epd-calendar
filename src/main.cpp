@@ -100,10 +100,16 @@
 
 // ---------------------------------------------------------------- display
 // GDEY075T7 driver covers the Good Display GDEY075T7 and the Waveshare
-// 7.5" V2 (same UC8179 panel, 800x480). For the older GDEW075T7 panel,
-// change this line to GxEPD2_750_T7.
+// 7.5" V2 (same UC8179 panel, 800x480). The Portal calendar hardware
+// (BOARD_EZSBC_PORTAL) has the older GDEW075T7 panel (EK79655), so it
+// uses the GxEPD2_750_T7 driver instead.
+#ifdef BOARD_EZSBC_PORTAL
+GxEPD2_BW<GxEPD2_750_T7, GxEPD2_750_T7::HEIGHT>
+    display(GxEPD2_750_T7(EPD_CS_PIN, EPD_DC_PIN, EPD_RST_PIN, EPD_BUSY_PIN));
+#else
 GxEPD2_BW<GxEPD2_750_GDEY075T7, GxEPD2_750_GDEY075T7::HEIGHT>
     display(GxEPD2_750_GDEY075T7(EPD_CS_PIN, EPD_DC_PIN, EPD_RST_PIN, EPD_BUSY_PIN));
+#endif
 
 // Web preview canvas: the same 800x480, 1-bit framebuffer the e-paper
 // would show. GxEPD_BLACK is 0 and GxEPD_WHITE is 1, which is also the
@@ -1342,6 +1348,9 @@ static void sleepUntilNextRefresh() {
   Serial.printf("Sleeping %.1f hours until next refresh (%02d:00)\n",
                 (nextT - now) / 3600.0, nt.tm_hour);
   if (epaperEnabled) display.hibernate();  // cut power to the panel drivers
+#ifdef BOARD_EZSBC_PORTAL
+  digitalWrite(EPD_PWR_PIN, LOW);  // Portal driver board: cut panel power
+#endif
   WiFi.disconnect(true);
   esp_sleep_enable_timer_wakeup(sleepUs);
   esp_deep_sleep_start();
@@ -1350,6 +1359,9 @@ static void sleepUntilNextRefresh() {
 static void sleepOnError() {
   Serial.println("Sleeping 1 hour after error");
   if (epaperEnabled) display.hibernate();
+#ifdef BOARD_EZSBC_PORTAL
+  digitalWrite(EPD_PWR_PIN, LOW);  // Portal driver board: cut panel power
+#endif
   WiFi.disconnect(true);
   esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_ON_ERROR_SEC * 1000000ULL);
   esp_deep_sleep_start();
@@ -1390,6 +1402,14 @@ void setup() {
   if (previewEnabled && setupMode) startWebPreview();
 
   if (epaperEnabled) {
+#ifdef BOARD_EZSBC_PORTAL
+    // Portal hardware: the Rev2.3 driver board gates panel power on
+    // GPIO 32 — HIGH to power the panel (mirrors the Portal
+    // firmware's DisplayGDEW075T7 driver), before SPI/display init.
+    pinMode(EPD_PWR_PIN, OUTPUT);
+    digitalWrite(EPD_PWR_PIN, HIGH);
+    delay(100);
+#endif
     SPI.begin(EPD_SCK_PIN, -1, EPD_MOSI_PIN, EPD_CS_PIN);
     display.init(115200, true, 2, false);
     display.setRotation(0);
