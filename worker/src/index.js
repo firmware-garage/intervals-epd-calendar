@@ -1,57 +1,171 @@
-// garmin-epd-relay — Cloudflare Worker
+// Intervals.icu relay — Cloudflare Worker
 //
-// Why this exists: the ESP32's Arduino mbedTLS build only speaks
-// TLS 1.2, and personal.connectapi.garmin.com requires TLS 1.3
-// (proven Dec 4, 2026: TLS 1.2 fails with a protocol_version fatal
-// alert, TLS 1.3 succeeds, on the same PC/network). The ESP32
-// therefore cannot call Garmin directly at all. This Worker does
-// the TLS 1.3 part: it exchanges the Garmin Personal API key for a
-// 24-hour token and fetches the week's activities, then hands the
-// ESP32 the same JSON over HTTPS — Cloudflare's edge, which the
-// ESP32 can already reach over TLS 1.2 (proven: HTTPS GET to
-// cloudflare.com returned 200 from the ESP32).
-//
-// The Garmin key never lives on the ESP32. It is a Worker secret
-// (GARMIN_API_KEY). The ESP32 authenticates to this Worker with a
-// second secret (RELAY_TOKEN, header X-Relay-Token), which is
-// stored in the ESP32's Preferences via its setup page. If the
-// relay token ever leaks, rotate it in both places; the Garmin
-// key itself stays untouched.
+// The ESP32 could call Intervals.icu directly (it accepts TLS 1.2),
+// but a personal Intervals.icu API key has full account access.
+// This Worker keeps that key off the ESP32 and off its local HTTP
+// setup page. The key is a Worker secret (INTERVALS_API_KEY); the
+// ESP32 authenticates here with a second secret (RELAY_TOKEN,
+// header X-Relay-Token), stored in the ESP32's Preferences.
 //
 // Endpoints:
 //   GET /health — public, {"ok":true}, for a quick deployment check.
 //   GET /activities?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD
-//     — requires X-Relay-Token. Returns Garmin's
-//     SummarizedActivityDTO array as-is, so the ESP32 parses it
-//     exactly as it used to parse Garmin's own response.
-//   GET /ytd?year=YYYY — requires X-Relay-Token. Returns
-//     {"year", "ytdDistanceM", "ytdCount"}: the summed distance
-//     (metres) of every activity from Jan 1 to today. Garmin only
-//     returns 50 activities per call, so a full year is paged
-//     through here and summed on the Worker — the ESP32 only ever
-//     receives one small number, never a year of activities.
+//       &statsStartDate=YYYY-MM-DD&statsEndDate=YYYY-MM-DD
+//     — requires X-Relay-Token. Returns a small normalized array:
+//       {date, type, distanceM, movingSec, elapsedSec, elevationM,
+//        avgWatts, powerSec, maxWatts, z2Sec}
+//       start/end cover calendar dots plus the stats week;
+//       statsStart/statsEnd identify the previous Mon-Sun week for
+//       which 1-second max power is fetched.
+//   GET /ytd?year=YYYY&endDate=YYYY-MM-DD
+//     — requires X-Relay-Token. Returns
+//       {"year", "ytdDistanceM", "ytdCount"} through endDate.
 //
-// Secrets (set with `wrangler secret put <NAME>`):
-//   GARMIN_API_KEY — Personal API key from Garmin Connect Web.
-//   RELAY_TOKEN    — any random string; must match the ESP32 setup.
+// Secrets:
+//   INTERVALS_API_KEY — personal API key from Intervals.icu Settings.
+//   RELAY_TOKEN       — any random string; must match ESP32 setup.
+//
+// Athlete id 0 means "the owner of the API key", so no athlete id
+// needs to be configured. Intervals.icu personal-key auth is HTTP
+// Basic with the literal username API_KEY and the key as password.
 
-const GARMIN_BASE = "https://personal.connectapi.garmin.com";
-const TOKEN_URL =
-  GARMIN_BASE +
-  "/personalapitoken-service/personal-api/personal-api-key/token";
-const ACTIVITIES_URL =
-  GARMIN_BASE +
-  "/activitylist-service/activities/search/activities";
+const INTERVALS_BASE = "https://intervals.icu/api/v1";
+const ACTIVITY_FIELDS = [
+  "id",
+  "start_date_local",
+  "type",
+  "distance",
+  "icu_distance",
+  "moving_time",
+  "elapsed_time",
+  "total_elevation_gain",
+  "device_watts",
+  "icu_average_watts",
+  "icu_recording_time",
+  "icu_zone_times",
+].join(",");
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+    },
   });
 }
 
 function isDate(s) {
   return typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s);
+}
+
+// Intervals.icu accepts a bare date for "newest", but its docs do
+// not promise that a bare date includes that whole local day.
+// Sending end-of-day makes the inclusive intent explicit, which
+// matters for the Sunday at the end of the stats week.
+function endOfDay(date) {
+  return date + "T23:59:59";
+}
+
+function numberOrNull(v) {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+function intOrNull(v) {
+  const n = numberOrNull(v);
+  return n === null ? null : Math.round(n);
+}
+
+async function fetchIntervals(path, env) {
+  return fetch(INTERVALS_BASE + path, {
+    headers: {
+      Authorization: "Basic " + btoa("API_KEY:" + env.INTERVALS_API_KEY),
+      Accept: "application/json",
+    },
+  });
+}
+
+function intervalsError(res, what) {
+  if (res.status === 401 || res.status === 403) {
+    return json({ error: "intervals key invalid", status: res.status }, 401);
+  }
+  return json(
+    { error: `intervals ${what} failed`, status: res.status },
+    502,
+  );
+}
+
+// Map activity id -> actual best 1-second watts for the stats week.
+// This deliberately does not use icu_pm_p_max: that is a modelled
+// Pmax from the power model, not the peak the rider actually hit.
+async function fetchMaxWattsByActivity(statsStart, statsEnd, env) {
+  const params = new URLSearchParams({
+    oldest: statsStart,
+    newest: endOfDay(statsEnd),
+    type: "Ride",
+    secs: "1",
+  });
+  const res = await fetchIntervals(
+    "/athlete/0/activity-power-curves.json?" + params.toString(),
+    env,
+  );
+  if (!res.ok) {
+    // A bad key is fatal and should be reported as such. Any other
+    // power-curve failure only costs the Max Power cell, so let the
+    // rest of the display update with maxWatts null.
+    if (res.status === 401 || res.status === 403) {
+      return { error: intervalsError(res, "power curve") };
+    }
+    return { byId: new Map() };
+  }
+
+  const payload = await res.json();
+  const secs = Array.isArray(payload.secs) ? payload.secs : [];
+  const oneSecondIndex = secs.indexOf(1);
+  const wattsIndex = oneSecondIndex >= 0 ? oneSecondIndex : 0;
+  const byId = new Map();
+  for (const curve of payload.curves || []) {
+    if (!curve || typeof curve.id !== "string") continue;
+    const watts = Array.isArray(curve.watts)
+      ? intOrNull(curve.watts[wattsIndex])
+      : null;
+    if (watts !== null) byId.set(curve.id, watts);
+  }
+  return { byId };
+}
+
+export function normalizeActivity(a, maxWattsById = new Map()) {
+  const measuredPower = a.device_watts === true;
+  let z2Sec = null;
+  if (measuredPower && Array.isArray(a.icu_zone_times)) {
+    const z2 = a.icu_zone_times.find((z) => z && z.id === "Z2");
+    z2Sec = z2 ? intOrNull(z2.secs) : 0;
+  }
+
+  const distance = numberOrNull(a.distance);
+  const icuDistance = numberOrNull(a.icu_distance);
+  return {
+    date:
+      typeof a.start_date_local === "string"
+        ? a.start_date_local.slice(0, 10)
+        : "",
+    type: typeof a.type === "string" ? a.type : "Other",
+    distanceM: distance !== null ? distance : icuDistance || 0,
+    movingSec: intOrNull(a.moving_time) || 0,
+    elapsedSec: intOrNull(a.elapsed_time) || 0,
+    elevationM: numberOrNull(a.total_elevation_gain) || 0,
+    // Only measured power counts. Estimated watts would make Avg
+    // Power and Zone 2 look like power-meter data when they are not.
+    avgWatts: measuredPower ? intOrNull(a.icu_average_watts) : null,
+    powerSec: measuredPower
+      ? intOrNull(a.icu_recording_time) || intOrNull(a.moving_time)
+      : null,
+    maxWatts:
+      measuredPower && typeof a.id === "string"
+        ? maxWattsById.get(a.id) ?? null
+        : null,
+    z2Sec,
+  };
 }
 
 export default {
@@ -62,107 +176,109 @@ export default {
       return json({ ok: true });
     }
 
-    if (request.method !== "GET" || (url.pathname !== "/activities" && url.pathname !== "/ytd")) {
+    if (
+      request.method !== "GET" ||
+      (url.pathname !== "/activities" && url.pathname !== "/ytd")
+    ) {
       return json({ error: "not found" }, 404);
     }
 
-    if (!env.RELAY_TOKEN || request.headers.get("X-Relay-Token") !== env.RELAY_TOKEN) {
+    if (
+      !env.RELAY_TOKEN ||
+      request.headers.get("X-Relay-Token") !== env.RELAY_TOKEN
+    ) {
       return json({ error: "unauthorized" }, 401);
     }
-    if (!env.GARMIN_API_KEY) {
-      return json({ error: "garmin key not configured" }, 500);
+    if (!env.INTERVALS_API_KEY) {
+      return json({ error: "intervals key not configured" }, 500);
     }
 
-    // 1. Exchange the key for a 24-hour token (plain text, not JSON).
-    const tokenRes = await fetch(TOKEN_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `ApiKey ${env.GARMIN_API_KEY}`,
-        Accept: "text/plain",
-      },
-    });
-    if (!tokenRes.ok) {
-      // 401/403 here means the Garmin key is bad or expired.
-      return json(
-        { error: "garmin token failed", status: tokenRes.status },
-        tokenRes.status === 401 || tokenRes.status === 403 ? 401 : 502,
-      );
-    }
-    const token = (await tokenRes.text()).trim();
-    if (!token) {
-      return json({ error: "garmin token empty" }, 502);
-    }
-
-    // 2a. /ytd: page through Jan 1 to today and sum the distance.
-    // All sports, all activities — the caller asked for the total
-    // mileage sum, not one sport. Pages are 50 at a time; the loop
-    // stops on a short page (or an empty one).
     if (url.pathname === "/ytd") {
-      const now = new Date();
-      const year = parseInt(url.searchParams.get("year") || now.getUTCFullYear(), 10);
-      if (!year || year < 2000 || year > 2100) {
-        return json({ error: "year (YYYY) is required" }, 400);
-      }
-      const today = now.toISOString().slice(0, 10);
-      const startDate = `${year}-01-01`;
-      let ytdDistanceM = 0;
-      let ytdCount = 0;
-      let start = 0;
-      for (;;) {
-        const pageRes = await fetch(
-          `${ACTIVITIES_URL}?startDate=${startDate}&endDate=${today}&start=${start}&limit=50`,
-          {
-            headers: {
-              Authorization: `Bearer ${token}`,
-              Accept: "application/json",
-            },
-          },
+      const endDate =
+        url.searchParams.get("endDate") ||
+        new Date().toISOString().slice(0, 10);
+      const year = parseInt(
+        url.searchParams.get("year") || endDate.slice(0, 4),
+        10,
+      );
+      if (!isDate(endDate) || !year || year < 2000 || year > 2100) {
+        return json(
+          { error: "year (YYYY) and endDate (YYYY-MM-DD) are required" },
+          400,
         );
-        if (!pageRes.ok) {
-          return json(
-            { error: "garmin activities failed", status: pageRes.status },
-            pageRes.status === 401 || pageRes.status === 403 ? 401 : 502,
-          );
-        }
-        const page = await pageRes.json();
-        for (const a of page) {
-          if (typeof a.distance === "number") ytdDistanceM += a.distance;
-          ytdCount++;
-        }
-        if (page.length < 50) break;
-        start += 50;
       }
-      return json({ year, ytdDistanceM, ytdCount });
+
+      const params = new URLSearchParams({
+        oldest: `${year}-01-01`,
+        newest: endOfDay(endDate),
+        fields: "distance,icu_distance",
+      });
+      const res = await fetchIntervals(
+        "/athlete/0/activities?" + params.toString(),
+        env,
+      );
+      if (!res.ok) return intervalsError(res, "activities");
+
+      const activities = await res.json();
+      let ytdDistanceM = 0;
+      for (const a of activities) {
+        const distance = numberOrNull(a.distance);
+        const icuDistance = numberOrNull(a.icu_distance);
+        ytdDistanceM += distance !== null ? distance : icuDistance || 0;
+      }
+      return json({ year, ytdDistanceM, ytdCount: activities.length });
     }
 
-    // 2b. /activities: one page, Sunday through today, passed
-    // through unchanged.
     const startDate = url.searchParams.get("startDate");
     const endDate = url.searchParams.get("endDate");
-    if (!isDate(startDate) || !isDate(endDate)) {
-      return json({ error: "startDate and endDate (YYYY-MM-DD) are required" }, 400);
-    }
-
-    const activitiesRes = await fetch(
-      `${ACTIVITIES_URL}?startDate=${startDate}&endDate=${endDate}&start=0&limit=50`,
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/json",
-        },
-      },
-    );
-    if (!activitiesRes.ok) {
+    const statsStartDate = url.searchParams.get("statsStartDate");
+    const statsEndDate = url.searchParams.get("statsEndDate");
+    if (!isDate(startDate) || !isDate(endDate) || startDate > endDate) {
       return json(
-        { error: "garmin activities failed", status: activitiesRes.status },
-        activitiesRes.status === 401 || activitiesRes.status === 403 ? 401 : 502,
+        { error: "startDate and endDate (YYYY-MM-DD) are required" },
+        400,
+      );
+    }
+    if (
+      (statsStartDate || statsEndDate) &&
+      (!isDate(statsStartDate) ||
+        !isDate(statsEndDate) ||
+        statsStartDate > statsEndDate)
+    ) {
+      return json(
+        { error: "statsStartDate and statsEndDate (YYYY-MM-DD) are required" },
+        400,
       );
     }
 
-    // Pass Garmin's array through unchanged.
-    return new Response(await activitiesRes.text(), {
-      status: 200,
-      headers: { "content-type": "application/json" },
+    const params = new URLSearchParams({
+      oldest: startDate,
+      newest: endOfDay(endDate),
+      fields: ACTIVITY_FIELDS,
     });
+    const activitiesRes = await fetchIntervals(
+      "/athlete/0/activities?" + params.toString(),
+      env,
+    );
+    if (!activitiesRes.ok) return intervalsError(activitiesRes, "activities");
+    const activities = await activitiesRes.json();
+    if (!Array.isArray(activities)) {
+      return json({ error: "intervals activities failed" }, 502);
+    }
+
+    let maxWattsById = new Map();
+    if (statsStartDate && statsEndDate) {
+      const max = await fetchMaxWattsByActivity(
+        statsStartDate,
+        statsEndDate,
+        env,
+      );
+      if (max.error) return max.error;
+      maxWattsById = max.byId;
+    }
+
+    return json(
+      activities.map((a) => normalizeActivity(a, maxWattsById)),
+    );
   },
 };

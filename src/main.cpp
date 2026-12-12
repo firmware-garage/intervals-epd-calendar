@@ -1,43 +1,39 @@
 /*
- * garmin-epd
+ * garmin-epd (legacy project/device name; data source is Intervals.icu)
  *
  * FireBeetle 2 ESP32-E + 7.5" e-paper (800x480, B/W) + DESPI-C02
- * Shows this week's Garmin stats (Sunday start, miles) alongside a
- * generic month calendar. Refreshes twice a day — midnight, plus a
- * second refresh at a configurable hour (default 4 PM) — then deep
- * sleeps between refreshes.
+ * Shows the previous completed Monday-Sunday week's Intervals.icu
+ * stats alongside a traditional Sunday-Saturday month calendar.
+ * Refreshes twice a day — midnight, plus a second refresh at a
+ * configurable hour (default 4 PM) — then deep sleeps between
+ * refreshes. The right-hand stats therefore roll over at Monday
+ * midnight and then stay fixed until the next Monday, apart from
+ * late syncs or edits to that completed week. The calendar dots
+ * and YTD distance still include the current day.
  *
- * Power: 3x AA (4.5 V) -> low-quiescent 3.3 V buck -> FireBeetle 3V3.
- * Do NOT feed 4.5 V straight into 3V3. See README.md "Power".
+ * Power: 3x AA (4.5 V) -> VIN (see README.md "Power").
  *
  * Layout (800x480, landscape) — matches docs/sample-layout.webp:
- *   Top bar    : Tuesday, December 1, 2026 | Week: Sun Nov 29 - Sat Dec 5
+ *   Top bar    : Tuesday, December 1, 2026
  *   Left       : December 2026 month grid, Sunday start, today highlighted
- *   Right top  : THIS WEEK — total distance / time / elevation
+ *   Right top  : previous Mon-Sun — distance / time / elevation / YTD
  *   Right mid  : CYCLING — max power, Zone 2 time, avg power, longest ride
- *   Right bot  : TIME BY SPORT pie chart, by moving time (not distance)
+ *   Right bot  : TIME BY SPORT donut, by moving time (not distance)
  *
- * Garmin flow (per wake) — via a Cloudflare Worker relay, NOT
- * directly to Garmin. The ESP32's Arduino mbedTLS build only
- * speaks TLS 1.2, and personal.connectapi.garmin.com requires
- * TLS 1.3 (proven Dec 4, 2026: TLS 1.2 fails with a
- * protocol_version fatal alert, TLS 1.3 succeeds, on the same
- * PC/network — and the ESP32, Windows schannel and mbedTLS all
- * fail while Python/OpenSSL succeeds). Direct ESP32 -> Garmin
- * therefore cannot work at all, and no amount of retrying the
- * token exchange will fix it. The Worker (see worker/) does the
- * TLS 1.3 part — it exchanges the Garmin Personal API key for a
- * 24-hour token and fetches the activity search — and hands the
- * ESP32 the same JSON over HTTPS to Cloudflare's edge, which the
- * ESP32 can reach over TLS 1.2. The Garmin key lives only as a
- * Worker secret, never on the ESP32; the ESP32 authenticates to
- * the Worker with a relay token (X-Relay-Token header).
- *   GET <worker-url>/activities
- *     ?startDate=<Sunday, YYYY-MM-DD>&endDate=<today, YYYY-MM-DD>
- *   The Worker returns one page of SummarizedActivityDTO records.
- *   Zone 2 time comes straight from each ride's powerTimeInZone_2
- *   field in that same summary — no extra per-ride calls, unlike
- *   the old Strava version.
+ * Intervals.icu flow (per wake) — via the existing Cloudflare Worker
+ * relay. Intervals.icu itself accepts TLS 1.2, so the relay is no
+ * longer needed for protocol reasons; it is kept so the personal
+ * Intervals.icu API key (which has full account access) never lives
+ * on the ESP32 or gets entered on its local HTTP setup page. The key
+ * is a Worker secret (INTERVALS_API_KEY). The ESP32 authenticates to
+ * the Worker with the existing relay token (X-Relay-Token header).
+ *   GET <worker-url>/activities?startDate=...&endDate=...
+ *       &statsStartDate=<previous Monday>&statsEndDate=<previous Sunday>
+ *   The Worker calls Intervals.icu with athlete id 0 (the key owner),
+ *   requests only the fields this display needs, and returns a small
+ *   normalized array. Zone 2 time comes from icu_zone_times (the Z2
+ *   entry); max power comes from the 1-second activity power curve,
+ *   not the modelled icu_pm_p_max field.
  *
  * Web preview (no e-paper needed):
  *   With WEB_PREVIEW_ENABLED in include/config.h (default on), the ESP32
@@ -59,10 +55,7 @@
  *   join your home Wi-Fi until you give it the SSID/password.
  *   STA-only after setup is deliberate: station mode uses only
  *   your home router for DNS and gateway, like any other client
- *   on the network. (AP+STA was once suspected of causing the
- *   Garmin HTTP -1; that turned out to be TLS 1.3, not AP+STA —
- *   see the Garmin flow above. STA-only is kept anyway, it is
- *   simpler and the mDNS name is unique per device.)
+ *   on the network.
  *
  * Everything runs in setup(). loop() is empty in normal mode — the chip
  * deep sleeps. In preview mode loop() serves the web server.
@@ -95,8 +88,8 @@
 // Wi-Fi, the Worker URL + relay token, timezone and refresh hour
 // are stored in Preferences (NVS) and entered on the web setup
 // page — see "settings" below and README.md "First-time setup".
-// The Garmin Personal API key itself is NOT on the device: it
-// lives only as a secret on the Cloudflare Worker (see worker/).
+// The Intervals.icu personal API key itself is NOT on the device:
+// it lives only as a secret on the Cloudflare Worker (see worker/).
 
 // ---------------------------------------------------------------- display
 // GDEY075T7 driver covers the Good Display GDEY075T7 and the Waveshare
@@ -139,8 +132,9 @@ struct WeekStats {
   double swimDistM = 0;
 
   // Cycling only
-  long maxWatts = 0;           // best max_watts across rides this week
+  long maxWatts = 0;           // best 1-second power across rides last week
   long z2Sec = 0;              // summed power Zone 2 time across rides
+  bool hasZ2 = false;          // true if a ride reported Zone 2 time (even 0)
   double rideAvgWattsSum = 0;  // weighted by ride time, for avg power
   long rideAvgWattsSec = 0;
   double longestRideM = 0;
@@ -150,23 +144,20 @@ struct WeekStats {
 
 static WeekStats stats;
 // One flag per day of the current month (index 1-31): true when at
-// least one activity started that day. Filled in fetchWeek() from
-// the month's activities, drawn as a dot in drawCalendar().
+// least one activity started that day. Filled in fetchActivities()
+// from the month's activities, drawn as a dot in drawCalendar().
 static bool activityDays[32] = {false};
 // Year-to-date total distance (metres), all sports, Jan 1 to today.
 // -1 means the /ytd call has not succeeded yet; the row shows "--".
 static double g_ytdDistanceM = -1;
 static String lastError = "";
 
-// Distinct error shown when the Garmin key is expired or invalid
-// (the Worker returns 401 when Garmin rejects the key). Kept short
-// so it fits drawError's single 12pt line; the preview page adds
-// the pointer. The key lives on the Worker, not the device —
-// replacing it is `wrangler secret put GARMIN_API_KEY` + deploy,
-// no ESP32 change. The 24-hour access token is auto-renewed on
-// every Worker call — only the key itself (max 1 year) needs
-// manual replacement.
-static const char* KEY_EXPIRED_MSG = "Garmin key expired or invalid";
+// Distinct error shown when Intervals.icu rejects the Worker's
+// personal API key. Kept short so it fits drawError's single 12pt
+// line; the preview page adds the pointer. The key lives on the
+// Worker, not the device — replacing it is a Worker secret change,
+// no ESP32 change.
+static const char* INTERVALS_KEY_MSG = "Intervals.icu key invalid";
 // Distinct error shown when the Worker rejects the relay token
 // (HTTP 401 from the Worker for a bad/missing X-Relay-Token).
 static const char* RELAY_TOKEN_MSG = "Relay token rejected - check Setup";
@@ -175,12 +166,13 @@ static struct tm nowLocal;
 // ---------------------------------------------------------------- settings
 // Wi-Fi, Worker URL + relay token, timezone and the second refresh
 // hour are NOT hard-coded and NOT in a secrets.h file. They live in
-// Preferences (NVS, namespace "garmin-epd") and are entered on the
-// web setup page at http://192.168.4.1/setup — the same pattern as
-// the Portal e-ink calendar (plug in USB, the AP comes up, open the
-// page). The Wi-Fi password and relay token are never printed to
-// Serial and never echoed back in the setup form. The Garmin key is
-// not stored here at all — it is a Worker secret (see worker/).
+// Preferences (NVS, namespace "garmin-epd", a legacy name kept so
+// existing settings survive) and are entered on the web setup page
+// at http://192.168.4.1/setup — the same pattern as the Portal
+// e-ink calendar (plug in USB, the AP comes up, open the page).
+// The Wi-Fi password and relay token are never printed to Serial
+// and never echoed back in the setup form. The Intervals.icu key
+// is not stored here at all — it is a Worker secret (see worker/).
 // Refresh schedule (see sleepUntilNextRefresh): twice a day —
 // midnight, plus a second refresh at g_secondRefreshHour (default
 // 16:00, set on the setup page). Midnight is fixed, not a setting.
@@ -222,9 +214,9 @@ static void loadSettings() {
   g_wifiPass = prefs.getString("wifi_pass", "");
   g_workerUrl = prefs.getString("worker_url", "");
   g_relayToken = prefs.getString("relay_token", "");
-  // Old firmware stored a Garmin key here; it is no longer used —
-  // the key lives on the Worker now. The stored value is ignored
-  // (and cleared on the next save from the setup page).
+  // Old firmware stored source API keys here; they are no longer
+  // used — the Intervals.icu key lives on the Worker now. Any old
+  // stored value is ignored and cleared on the next setup save.
   g_tzStr = prefs.getString("tz", DEFAULT_TIMEZONE_STR);
   g_secondRefreshHour = prefs.getUChar("refresh2_hr", DEFAULT_SECOND_REFRESH_HOUR);
   prefs.end();
@@ -279,10 +271,7 @@ static bool connectWiFi() {
   // is started only in setup mode (startWebPreview), where there
   // are no credentials to join with yet. After setup the device
   // is a plain station on your home Wi-Fi, using only your home
-  // router for DNS and gateway. AP+STA was suspected of
-  // interfering with the outbound TLS connection to Garmin
-  // (token exchange returning HTTP -1, while the same key worked
-  // from a PC on the same network).
+  // router for DNS and gateway.
   if (g_mdnsName.length() == 0) {
     char buf[24];
     snprintf(buf, sizeof(buf), "garmin-epd-%04x",
@@ -342,25 +331,32 @@ static bool syncTime() {
   return false;
 }
 
-// Epoch (UTC seconds) for the most recent Sunday at 00:00 local time.
-// Today is included: if today is Sunday, after = today 00:00.
-static time_t sundayEpoch() {
-  struct tm s = nowLocal;
-  s.tm_hour = 0; s.tm_min = 0; s.tm_sec = 0;
-  s.tm_isdst = -1;
-  // tm_wday: 0 = Sunday. Subtract that many days.
-  time_t midnight = mktime(&s);
-  return midnight - (time_t)nowLocal.tm_wday * 86400;
+// Previous completed Monday-Sunday week, in local dates. On Monday
+// Dec 14, for example, this is Mon Dec 7 through Sun Dec 13; it
+// stays that range all week and rolls again at Monday midnight.
+// Date arithmetic goes through tm_mday + mktime normalization, not
+// fixed 86400-second steps, so DST transition weeks still land on
+// the right calendar dates.
+static struct tm datePlusDays(struct tm d, int days) {
+  d.tm_mday += days;
+  d.tm_hour = 0; d.tm_min = 0; d.tm_sec = 0;
+  d.tm_isdst = -1;
+  mktime(&d);  // normalizes tm_mday overflow and weekday
+  return d;
+}
+static struct tm previousWeekStartTm() {
+  // tm_wday: 0 = Sunday. Days since this week's Monday:
+  int sinceMonday = (nowLocal.tm_wday + 6) % 7;
+  return datePlusDays(nowLocal, -(sinceMonday + 7));
+}
+static struct tm previousWeekEndTm() {
+  return datePlusDays(previousWeekStartTm(), 6);
 }
 
-static time_t saturdayEpoch() { return sundayEpoch() + 6 * 86400; }
-
-// ---------------------------------------------------------------- Garmin
-// Garmin data comes via the Cloudflare Worker relay (see worker/),
-// NOT directly from Garmin. The ESP32 cannot speak TLS 1.3 and
-// Garmin requires it — see the file header. The Worker returns
-// Garmin's SummarizedActivityDTO array unchanged, so the parsing
-// below is the same as it was for a direct Garmin response.
+// ---------------------------------------------------------------- Intervals.icu
+// Data comes via the Cloudflare Worker relay (see worker/), which
+// holds the Intervals.icu personal API key as a secret and returns
+// a small normalized activity array. The ESP32 never sees the key.
 static String isoDate(const struct tm &d) {
   char buf[16];
   snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
@@ -368,38 +364,42 @@ static String isoDate(const struct tm &d) {
   return String(buf);
 }
 
-// Sport group from Garmin's activityType.typeKey (a string, e.g.
-// "cycling", "road_biking", "trail_running", "lap_swimming").
-static String sportGroup(const String &typeKey) {
-  if (typeKey == "cycling" || typeKey == "road_biking" ||
-      typeKey == "mountain_biking" || typeKey == "indoor_cycling" ||
-      typeKey == "virtual_ride")
+// Sport group from the Intervals.icu activity type (a string such
+// as "Ride", "VirtualRide", "TrailRun", or "OpenWaterSwim").
+static String sportGroup(const String &type) {
+  if (type == "Ride" || type == "VirtualRide" ||
+      type == "MountainBikeRide" || type == "GravelRide" ||
+      type == "EBikeRide" || type == "EMountainBikeRide" ||
+      type == "TrackRide" || type == "TrackCycling" ||
+      type == "Cyclocross" || type == "Handcycle" ||
+      type == "Velomobile")
     return "Ride";
-  if (typeKey == "running" || typeKey == "trail_running" ||
-      typeKey == "treadmill_running" || typeKey == "track_running" ||
-      typeKey == "indoor_running")
+  if (type == "Run" || type == "TrailRun" || type == "VirtualRun")
     return "Run";
-  if (typeKey == "swimming" || typeKey == "lap_swimming" ||
-      typeKey == "open_water_swimming")
+  if (type == "Swim" || type == "OpenWaterSwim" || type == "VirtualSwim")
     return "Swim";
   return "Other";
 }
 
-// Format a local date as YYYY-MM-DD for the Worker's startDate/endDate.
-static bool fetchWeek() {
-  struct tm sun; time_t su = sundayEpoch(); localtime_r(&su, &sun);
-  // Fetch the whole month, not just the week: the calendar dots
-  // need every activity day from the 1st through today. Week stats
-  // are still computed only from activities on or after Sunday
-  // (see the date check in the loop below), so the totals do not
-  // change — only the date range fetched does.
-  struct tm first; time_t f = mktime(&nowLocal); localtime_r(&f, &first);
+static bool fetchActivities() {
+  struct tm statsStartTm = previousWeekStartTm();
+  struct tm statsEndTm = previousWeekEndTm();
+  String statsStart = isoDate(statsStartTm);
+  String statsEnd = isoDate(statsEndTm);
+  String todayStr = isoDate(nowLocal);
+
+  // Fetch the union of two ranges:
+  //  - previous Mon-Sun, for every right-hand stat, and
+  //  - the current calendar month through today, for calendar dots.
+  // Activities outside the stats week are used for dots only. This
+  // also handles a stats week that crosses a month or year boundary.
+  struct tm first = nowLocal;
   first.tm_mday = 1; first.tm_hour = 0; first.tm_min = 0; first.tm_sec = 0;
   first.tm_isdst = -1;
   mktime(&first);
   String monthStart = isoDate(first);
-  String weekStart = isoDate(sun);
-  String todayStr = isoDate(nowLocal);
+  String fetchStart = statsStart < monthStart ? statsStart : monthStart;
+
   // The Worker URL is stored as the full /activities URL. If the
   // user pasted just the Worker root, append /activities here.
   String url = g_workerUrl;
@@ -408,8 +408,10 @@ static bool fetchWeek() {
     if (url.endsWith("/")) url += "activities";
     else url += "/activities";
   }
-  url += "?startDate=" + monthStart +
-         "&endDate=" + todayStr;
+  url += "?startDate=" + fetchStart +
+         "&endDate=" + todayStr +
+         "&statsStartDate=" + statsStart +
+         "&statsEndDate=" + statsEnd;
   WiFiClientSecure client;
   client.setInsecure();  // Cloudflare edge, personal display. See README.
   client.setTimeout(HTTP_TIMEOUT_MS / 1000);
@@ -426,79 +428,79 @@ static bool fetchWeek() {
   http.end();
   if (code != HTTP_CODE_OK) {
     Serial.printf("Worker activities: HTTP %d %s\n", code, payload.c_str());
-    if (code == 401) {
-      // The Worker returns 401 for two different reasons, and the
-      // body tells them apart: "unauthorized" is the relay token,
-      // "garmin token failed" is the Garmin key. The display shows
-      // the matching distinct error so the fix is obvious.
-      if (payload.indexOf("garmin") >= 0) {
-        Serial.println("Worker: Garmin key expired or invalid — rotate it on the Worker (wrangler secret put GARMIN_API_KEY)");
-        lastError = KEY_EXPIRED_MSG;
-      } else {
-        Serial.println("Worker: relay token rejected — check the token in Setup");
-        lastError = RELAY_TOKEN_MSG;
-      }
+    if (payload.indexOf("intervals key") >= 0) {
+      // Bad/missing INTERVALS_API_KEY secret on the Worker.
+      Serial.println("Worker: Intervals.icu key invalid or not configured — update INTERVALS_API_KEY on the Worker");
+      lastError = INTERVALS_KEY_MSG;
+    } else if (code == 401) {
+      Serial.println("Worker: relay token rejected — check the token in Setup");
+      lastError = RELAY_TOKEN_MSG;
     } else {
-      lastError = "Garmin relay failed";
+      lastError = "Intervals relay failed";
     }
     return false;
   }
-  // Garmin's SummarizedActivityDTO has ~225 fields per activity
-  // (about 3-4 KB each), far more than this display needs. Parse
-  // only the fields below — without a filter, a full week of
-  // activities would not fit in RAM.
+
+  // The Worker has already reduced Intervals.icu's large activity
+  // objects to these fields. The filter is belt-and-braces so an
+  // unexpected extra field cannot bloat the parse.
   JsonDocument filter;
-  filter[0]["distance"] = true;
-  filter[0]["movingDuration"] = true;
-  filter[0]["duration"] = true;
-  filter[0]["elevationGain"] = true;
-  filter[0]["avgPower"] = true;
-  filter[0]["maxPower"] = true;
-  filter[0]["powerTimeInZone_2"] = true;
-  filter[0]["startTimeLocal"] = true;
-  filter[0]["activityType"]["typeKey"] = true;
+  filter[0]["date"] = true;
+  filter[0]["type"] = true;
+  filter[0]["distanceM"] = true;
+  filter[0]["movingSec"] = true;
+  filter[0]["elapsedSec"] = true;
+  filter[0]["elevationM"] = true;
+  filter[0]["avgWatts"] = true;
+  filter[0]["powerSec"] = true;
+  filter[0]["maxWatts"] = true;
+  filter[0]["z2Sec"] = true;
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload,
       DeserializationOption::Filter(filter));
   if (err) {
-    Serial.printf("Garmin parse failed: %s\n", err.c_str());
-    lastError = "Garmin parse failed";
+    Serial.printf("Intervals parse failed: %s\n", err.c_str());
+    lastError = "Intervals parse failed";
     return false;
   }
   JsonArray acts = doc.as<JsonArray>();
   for (int d = 1; d < 32; d++) activityDays[d] = false;
-  Serial.printf("Garmin: %d activities this month\n", acts.size());
+  Serial.printf("Intervals: %d activities fetched (%s to %s); stats week %s to %s\n",
+                acts.size(), fetchStart.c_str(), todayStr.c_str(),
+                statsStart.c_str(), statsEnd.c_str());
 
   stats.activityCount = 0;
   for (JsonObject a : acts) {
-    // Activity date, from startTimeLocal ("2026-12-04 10:30:00").
-    // The dot is set for every activity in the month, even one
-    // before Sunday; the week stats below are only for activities
-    // on or after Sunday.
     String actDate = "";
-    const char* stl = a["startTimeLocal"];
-    if (stl) actDate = String(stl).substring(0, 10);
-    int actDay = 0;
-    if (actDate.length() == 10 && actDate.substring(0, 7) == todayStr.substring(0, 7)) {
-      actDay = actDate.substring(8, 10).toInt();
+    const char* date = a["date"];
+    if (date) actDate = String(date).substring(0, 10);
+
+    // Calendar dots cover the current month through today, even
+    // though the stats panel is last week.
+    if (actDate.length() == 10 &&
+        actDate.substring(0, 7) == todayStr.substring(0, 7)) {
+      int actDay = actDate.substring(8, 10).toInt();
       if (actDay >= 1 && actDay <= 31) activityDays[actDay] = true;
     }
-    if (actDate.length() > 0 && actDate < weekStart) {
-      // Before this week: dot only, no week stats.
+
+    // Every right-hand number is previous Mon-Sun only. Current-week
+    // activities do not leak into the totals before Monday.
+    if (actDate.length() != 10 || actDate < statsStart || actDate > statsEnd) {
       continue;
     }
+
     stats.activityCount++;
-    // activityType is an object: {"typeKey": "cycling", ...}.
-    String typeKey = "";
-    const char* tk = a["activityType"]["typeKey"];
-    if (tk) typeKey = tk;
-    String group = sportGroup(typeKey);
-    // movingDuration is seconds of moving time. Fall back to the
-    // timer duration if an activity has no movingDuration.
-    long moving = a["movingDuration"].as<long>();
-    if (moving == 0 && !a["duration"].isNull()) moving = a["duration"].as<long>();
-    double dist = a["distance"].as<double>();
-    double elev = a["elevationGain"].as<double>();
+    String type = "";
+    const char* typeStr = a["type"];
+    if (typeStr) type = typeStr;
+    String group = sportGroup(type);
+
+    long moving = a["movingSec"].as<long>();
+    if (moving == 0 && !a["elapsedSec"].isNull()) {
+      moving = a["elapsedSec"].as<long>();
+    }
+    double dist = a["distanceM"].as<double>();
+    double elev = a["elevationM"].as<double>();
 
     stats.totalMovingSec += moving;
     stats.totalDistanceM += dist;
@@ -507,23 +509,28 @@ static bool fetchWeek() {
     if (group == "Ride") {
       stats.rideSec += moving; stats.rideDistM += dist; stats.rideCount++;
       if (dist > stats.longestRideM) stats.longestRideM = dist;
-      if (!a["maxPower"].isNull()) {
-        long mw = a["maxPower"].as<long>();
+      if (!a["maxWatts"].isNull()) {
+        long mw = a["maxWatts"].as<long>();
         if (mw > stats.maxWatts) stats.maxWatts = mw;
-      }
-      if (!a["avgPower"].isNull()) {
-        double aw = a["avgPower"].as<double>();
-        stats.rideAvgWattsSum += aw * moving;
-        stats.rideAvgWattsSec += moving;
         stats.hasPower = true;
       }
-      // Zone 2 time comes straight from the summary:
-      // powerTimeInZone_2 is seconds in power zone 2 (Garmin's power
-      // zones). No extra per-ride call, no FIT parsing. If there is
-      // no power meter the field is null and the display shows "--".
-      if (!a["powerTimeInZone_2"].isNull()) {
-        long z2 = a["powerTimeInZone_2"].as<long>();
-        if (z2 > 0) { stats.z2Sec += z2; stats.hasPower = true; }
+      if (!a["avgWatts"].isNull()) {
+        double aw = a["avgWatts"].as<double>();
+        long powerSec = a["powerSec"].as<long>();
+        if (powerSec <= 0) powerSec = moving;
+        if (powerSec > 0) {
+          stats.rideAvgWattsSum += aw * powerSec;
+          stats.rideAvgWattsSec += powerSec;
+          stats.hasPower = true;
+        }
+      }
+      // Zone 2 seconds from Intervals.icu's icu_zone_times Z2 entry,
+      // extracted by the Worker. Null means no measured power/zone
+      // data; zero is a real answer and displays as 0.0 h.
+      if (!a["z2Sec"].isNull()) {
+        stats.z2Sec += a["z2Sec"].as<long>();
+        stats.hasZ2 = true;
+        stats.hasPower = true;
       }
     } else if (group == "Run") {
       stats.runSec += moving; stats.runDistM += dist;
@@ -536,17 +543,18 @@ static bool fetchWeek() {
   return true;
 }
 
-// YTD total from the Worker (GET /ytd, year defaults to this year).
-// The Worker pages through Jan 1 to today and sums the distance
-// server-side; the ESP32 only parses one small number. Non-fatal:
-// if it fails (e.g. the Worker has not been redeployed with /ytd
-// yet), the row shows "--" and the week data still stands.
+// YTD total from the Worker (GET /ytd). Unlike the stats week, YTD
+// remains current through today. The ESP32 passes its local year
+// and date so the Worker does not have to guess the timezone from
+// UTC. Non-fatal: if it fails, the row shows "--" and the previous
+// week's data still stands.
 static void fetchYtd() {
   String base = g_workerUrl;
   base.trim();
   if (base.endsWith("/activities")) base.remove(base.length() - 11);
   if (base.endsWith("/")) base.remove(base.length() - 1);
-  String url = base + "/ytd";
+  String url = base + "/ytd?year=" + String(nowLocal.tm_year + 1900) +
+               "&endDate=" + isoDate(nowLocal);
   WiFiClientSecure client;
   client.setInsecure();
   client.setTimeout(HTTP_TIMEOUT_MS / 1000);
@@ -574,13 +582,13 @@ static void fetchYtd() {
 }
 
 // One full data update: Wi-Fi + NTP + Worker relay. Stats are reset
-// first so a /refresh does not double-count the week.
+// first so a /refresh does not double-count the previous week.
 static bool updateData() {
   stats = WeekStats();
   lastError = "";
   bool ok = connectWiFi() && syncTime();
-  if (ok) ok = fetchWeek();
-  if (ok) fetchYtd();  // non-fatal: week data stands without it
+  if (ok) ok = fetchActivities();
+  if (ok) fetchYtd();  // non-fatal: previous-week data stands without it
   return ok;
 }
 
@@ -765,30 +773,25 @@ static void fillDonutSlice(Adafruit_GFX &gfx, int cx, int cy, int rOut, int rIn,
 }
 
 static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
-  // Budget for the 364px-tall panel: THIS WEEK ~110, CYCLING ~86
+  // Budget for the 364px-tall panel: previous week ~110, CYCLING ~86
   // (12pt header), TIME BY SPORT the rest, pie radius sized to
   // the space left. No footer notes — they crowded the panel.
   gfx.drawRect(x, y, w, h, GxEPD_BLACK);
   int cx = x + 18;
   int cy = y + 14;
 
-  // The week range heads this panel now, in place of "THIS WEEK":
-  // "Sun Nov 29 - Sat Dec 5, 2026", 12pt bold, fits the panel
-  // width where 18pt would not.
-  struct tm sat; time_t s = saturdayEpoch(); localtime_r(&s, &sat);
-  struct tm sun; time_t su = sundayEpoch(); localtime_r(&su, &sun);
+  // The previous Mon-Sun range heads this panel:
+  // "Mon Nov 30 - Sun Dec 6, 2026". The left calendar remains
+  // Sunday-Saturday; only these stats use the completed Mon-Sun week.
+  struct tm mon = previousWeekStartTm();
+  struct tm sun = previousWeekEndTm();
+  static const char* MONTH_ABBR[] = {"Jan","Feb","Mar","Apr","May","Jun",
+                                     "Jul","Aug","Sep","Oct","Nov","Dec"};
   char weekBuf[64];
-  snprintf(weekBuf, sizeof(weekBuf), "Sun %s %d - Sat %s %d, %d",
-           (sun.tm_mon == 0 ? "Jan" : sun.tm_mon == 1 ? "Feb" : sun.tm_mon == 2 ? "Mar" :
-            sun.tm_mon == 3 ? "Apr" : sun.tm_mon == 4 ? "May" : sun.tm_mon == 5 ? "Jun" :
-            sun.tm_mon == 6 ? "Jul" : sun.tm_mon == 7 ? "Aug" : sun.tm_mon == 8 ? "Sep" :
-            sun.tm_mon == 9 ? "Oct" : sun.tm_mon == 10 ? "Nov" : "Dec"),
-           sun.tm_mday,
-           (sat.tm_mon == 0 ? "Jan" : sat.tm_mon == 1 ? "Feb" : sat.tm_mon == 2 ? "Mar" :
-            sat.tm_mon == 3 ? "Apr" : sat.tm_mon == 4 ? "May" : sat.tm_mon == 5 ? "Jun" :
-            sat.tm_mon == 6 ? "Jul" : sat.tm_mon == 7 ? "Aug" : sat.tm_mon == 8 ? "Sep" :
-            sat.tm_mon == 9 ? "Oct" : sat.tm_mon == 10 ? "Nov" : "Dec"),
-           sat.tm_mday, sat.tm_year + 1900);
+  snprintf(weekBuf, sizeof(weekBuf), "Mon %s %d - Sun %s %d, %d",
+           MONTH_ABBR[mon.tm_mon], mon.tm_mday,
+           MONTH_ABBR[sun.tm_mon], sun.tm_mday,
+           sun.tm_year + 1900);
   gfx.setFont(&FreeSansBold12pt7b);
   gfx.setCursor(cx, cy + 16); gfx.print(weekBuf);
   gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
@@ -843,7 +846,7 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   cycleCell(cx, "Max Power",
             stats.hasPower || stats.maxWatts > 0 ? String(stats.maxWatts) + " W" : "--");
   cycleCell(cx + halfW, "Zone 2 Time",
-            stats.z2Sec > 0 ? fmtHours1dp(stats.z2Sec) : "--");
+            stats.hasZ2 ? fmtHours1dp(stats.z2Sec) : "--");
   cy += 46;
   cycleCell(cx, "Avg Power",
             stats.rideAvgWattsSec > 0
@@ -890,8 +893,7 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     gfx.drawCircle(px, py, pr, GxEPD_BLACK);
     gfx.drawCircle(px, py, prIn, GxEPD_BLACK);
   } else {
-    // Empty week: the open ring stays (Greg likes it), but there is
-    // no "No rides" text on it any more.
+    // Empty previous week: the open ring stays, with no text on it.
     gfx.drawCircle(px, py, pr, GxEPD_BLACK);
     gfx.drawCircle(px, py, prIn, GxEPD_BLACK);
   }
@@ -899,7 +901,7 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   // Legend, right of the pie: one compact 9pt line per sport, so
   // even four sports fit in the pie's height. The old two-line
   // rows (42px each) ran past the panel.
-  // How many legend rows this week has (sports with time). With 3+
+  // How many legend rows last week has (sports with time). With 3+
   // rows the top-aligned start already sits centred on the donut;
   // with 1-2 rows it leaves a gap at the bottom, so centre the
   // short group on the donut instead (rows are 20px, so the group
@@ -965,15 +967,14 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     // edge (not hugging the donut) and vertically centred on the
     // donut, the same centring the 1-2 row legend gets above.
     gfx.setFont(&FreeSans9pt7b);
-    const char* msg = "No activities yet this week.";
+    const char* msg = "No activities last week.";
     int16_t mbx, mby; uint16_t mbw, mbh;
     gfx.getTextBounds(msg, 0, 0, &mbx, &mby, &mbw, &mbh);
     gfx.setCursor(pctEdge - mbw, py + 4);
     gfx.print(msg);
   }
   // No footer note here either — the pie is by moving time and
-  // the values are all for this week; the note just crowded the
-  // bottom of the panel.
+  // the values are all for the previous Mon-Sun week.
 }
 
 static void drawError(Adafruit_GFX &gfx, const String &msg) {
@@ -1029,7 +1030,7 @@ static void handleRoot() {
   String html =
     "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-    "<title>Garmin EPD — 800x480 preview</title>"
+    "<title>Intervals.icu EPD — 800x480 preview</title>"
     "<style>body{margin:0;background:#555;font-family:sans-serif;color:#eee}"
     "main{width:800px;margin:24px auto}"
     "img{display:block;width:800px;height:480px;background:#fff;"
@@ -1038,10 +1039,10 @@ static void handleRoot() {
     "a{color:#fff}</style></head><body><main>"
     "<img src=\"/display.bmp?t=" + String(millis()) + "\" "
     "width=\"800\" height=\"480\" "
-    "alt=\"Garmin e-paper display, 800 by 480\">"
+    "alt=\"Intervals.icu e-paper display, 800 by 480\">"
     "<p>This is the exact 800x480 image the e-paper panel would show, "
     "at native size — no scaling. "
-    "<a href=\"/refresh\">Refresh from Garmin</a> &nbsp;|&nbsp; "
+    "<a href=\"/refresh\">Refresh from Intervals.icu</a> &nbsp;|&nbsp; "
     "<a href=\"/display.bmp\">Direct BMP</a> &nbsp;|&nbsp; "
     "<a href=\"/setup\">Setup</a></p>"
     "<p>Preview mode: the ESP32 stays awake to serve this page. "
@@ -1053,10 +1054,9 @@ static void handleRoot() {
     WiFi.localIP().toString() + "/</p>";
   if (lastError.length() > 0) {
     html += "<p>Last update failed: " + htmlEscape(lastError) + ".";
-    if (lastError == KEY_EXPIRED_MSG) {
-      html += " The Garmin key has expired (keys last at most 1 year) "
-              "or is invalid — rotate it on the Worker with "
-              "`wrangler secret put GARMIN_API_KEY`, then deploy. "
+    if (lastError == INTERVALS_KEY_MSG) {
+      html += " Intervals.icu rejected the Worker's personal API key "
+              "— update the INTERVALS_API_KEY secret on the Worker. "
               "No ESP32 change needed.";
     }
     if (lastError == RELAY_TOKEN_MSG) {
@@ -1136,13 +1136,13 @@ static void handleRefresh() {
 // token are never echoed back: those fields are left blank, and
 // blank means "keep the saved value". Only the SSID, Worker URL,
 // timezone and refresh hour are prefilled. Nothing secret is
-// printed to Serial, ever. The Garmin key is not a field here at
-// all — it lives only as a Worker secret (see worker/README.md).
+// printed to Serial, ever. The Intervals.icu key is not a field
+// here at all — it lives only as a Worker secret.
 static void handleSetup() {
   String html =
     "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-    "<title>Garmin EPD — setup</title>"
+    "<title>Intervals.icu EPD — setup</title>"
     "<style>body{margin:0;background:#555;font-family:sans-serif;color:#eee}"
     "main{width:480px;margin:24px auto;background:#444;padding:20px}"
     "h1{font-size:20px;margin:0 0 4px} p{font-size:14px;line-height:1.4}"
@@ -1151,7 +1151,7 @@ static void handleSetup() {
     "input[type=submit]{margin-top:18px;background:#222;color:#fff;"
     "border:1px solid #888;cursor:pointer}"
     "a{color:#fff}</style></head><body><main>"
-    "<h1>Garmin EPD — setup</h1>"
+    "<h1>Intervals.icu EPD — setup</h1>"
     "<p>Settings are stored on the device (Preferences) — nothing is "
     "hard-coded in the firmware. Wi-Fi SSID saved: " +
     String(g_wifiSsid.length() > 0 ? "yes" : "no") +
@@ -1167,27 +1167,26 @@ static void handleSetup() {
     "<label>Cloudflare Worker URL</label>"
     "<input type=\"text\" name=\"worker_url\" value=\"" + htmlEscape(g_workerUrl) + "\" required>"
     "<p>Full /activities URL from the deployed Worker, e.g. "
-    "https://garmin-epd-relay.&lt;your-subdomain&gt;.workers.dev/activities "
-    "— see worker/README.md. The ESP32 cannot call Garmin directly: "
-    "Garmin requires TLS 1.3 and this device only speaks TLS 1.2, so "
-    "the Worker does the Garmin call and hands the device the data.</p>"
+    "https://garmin-proxy.&lt;your-subdomain&gt;.workers.dev/activities "
+    "— see worker/README.md. The Worker holds the Intervals.icu "
+    "personal API key as a secret and hands this device only the "
+    "activity data it needs.</p>"
     "<label>Relay token</label>"
     "<input type=\"password\" name=\"relay_token\" placeholder=\"Leave blank to keep the saved token\">"
-    "<p>The same RELAY_TOKEN secret set on the Worker with "
-    "`wrangler secret put RELAY_TOKEN`. The Garmin key itself is "
-    "not entered here — it lives only as the Worker's GARMIN_API_KEY "
-    "secret, and is rotated there (see worker/README.md), not on "
-    "this page.</p>"
+    "<p>The same RELAY_TOKEN secret set on the Worker. The "
+    "Intervals.icu personal API key itself is not entered here — "
+    "it lives only as the Worker's INTERVALS_API_KEY secret.</p>"
     "<label>Timezone (POSIX TZ string)</label>"
     "<input type=\"text\" name=\"tz\" value=\"" + htmlEscape(g_tzStr) + "\">"
     "<p>Default is America/Chicago. Only change this if you move timezones.</p>"
     "<label>Second refresh hour (0-23)</label>"
     "<input type=\"number\" name=\"refresh2_hour\" min=\"0\" max=\"23\" value=\"" +
     String(g_secondRefreshHour) + "\">"
-    "<p>The display also refreshes at midnight, every day — that time "
-    "is fixed. The second refresh is in the evening so the display "
-    "already shows that day's ride: default 16 (4 PM), since most "
-    "rides finish by about 3 PM. Set it to 0 for midnight only.</p>"
+    "<p>The display also refreshes at midnight, every day — that "
+    "time is fixed, and Monday midnight rolls the stats panel to "
+    "the week that just ended. The second refresh updates the "
+    "calendar dots, YTD, and any late syncs: default 16 (4 PM). "
+    "Set it to 0 for midnight only.</p>"
     "<input type=\"submit\" value=\"Save settings\">"
     "</form>"
     "<p><a href=\"/\">Back to the display</a></p>"
@@ -1231,7 +1230,8 @@ static void handleSave() {
   prefs.putString("wifi_pass", newPass);
   prefs.putString("worker_url", newWorkerUrl);
   prefs.putString("relay_token", newRelayToken);
-  prefs.remove("garmin_key");  // old firmware stored the key here; it is no longer used
+  prefs.remove("garmin_key");  // legacy source keys are not stored on-device
+  prefs.remove("intervals_key");
   prefs.putString("tz", newTz);
   prefs.putUChar("refresh2_hr", (uint8_t)hour);
   prefs.end();
@@ -1253,7 +1253,7 @@ static void handleSave() {
     "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
     "<meta http-equiv=\"refresh\" content=\"4; url=/\">"
     "<title>Saved</title></head><body>"
-    "<p>Settings saved. Rebooting — the display will fetch Garmin. "
+    "<p>Settings saved. Rebooting — the display will fetch Intervals.icu. "
     "After setup the preview is on your home Wi-Fi only: open "
     "<a href=\"/\">" + afterUrl + "/</a> "
     "(or the DHCP IP printed on Serial) in a few seconds. "
@@ -1395,7 +1395,7 @@ void setup() {
 
   loadSettings();
   // No credentials stored yet -> setup mode: bring the AP up and
-  // serve the setup page instead of trying to fetch Garmin data.
+  // serve the setup page instead of trying to fetch activity data.
   // (No button-hold trigger: holding BOOT/GPIO0 at reset puts the
   // chip into the ROM download bootloader, so the sketch never runs.
   // To get back into setup later, use the Setup link on the preview
@@ -1477,7 +1477,7 @@ void loop() {
     }
     if (refreshRequested && !setupMode) {
       refreshRequested = false;
-      Serial.println("Manual refresh requested — fetching Garmin");
+      Serial.println("Manual refresh requested — fetching Intervals.icu");
       bool ok = updateData();
       previewOk = ok;
       renderAll(ok);
@@ -1494,7 +1494,7 @@ void loop() {
         time_t due = latestScheduledRefresh(now);
         if (due > 0 && due > lastAutoRefreshEpoch) {
           lastAutoRefreshEpoch = due;
-          Serial.println("Scheduled refresh time reached — fetching Garmin");
+          Serial.println("Scheduled refresh time reached — fetching Intervals.icu");
           bool ok = updateData();
           previewOk = ok;
           renderAll(ok);

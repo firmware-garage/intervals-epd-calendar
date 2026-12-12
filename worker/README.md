@@ -1,75 +1,100 @@
-# garmin-epd-relay — Cloudflare Worker
+# Intervals.icu relay — Cloudflare Worker
 
-Relay between the ESP32 and Garmin's Personal API. The ESP32's
-Arduino mbedTLS build only speaks TLS 1.2, and
-`personal.connectapi.garmin.com` requires TLS 1.3 (proven Dec 4,
-2026: TLS 1.2 fails with a protocol_version fatal alert, TLS 1.3
-succeeds). The ESP32 therefore cannot call Garmin directly. This
-Worker does the TLS 1.3 part and hands the ESP32 the activities
-over HTTPS to Cloudflare's edge, which the ESP32 can reach over
-TLS 1.2.
+Relay between the ESP32 and Intervals.icu.
 
-## Deploy (once)
+Intervals.icu accepts TLS 1.2, so this relay is not needed for
+protocol translation. It is kept for key custody: a personal
+Intervals.icu API key has full account access, so it should not
+live on the ESP32 or be typed into the device's local HTTP setup
+page. The key stays here as a Worker secret. The ESP32 only knows
+the Worker URL and a relay token that can read this display's
+normalized activity data and nothing else.
 
-1. Free Cloudflare account, if you do not have one:
-   https://dash.cloudflare.com/sign-up
-2. From this `worker/` folder, with Node installed:
-   ```
-   npx wrangler login
-   npx wrangler deploy
-   ```
-   Note the URL it prints, e.g.
-   `https://garmin-epd-relay.<your-subdomain>.workers.dev`
-3. Set the two secrets (values are typed at the prompt, never
-   written in a file):
-   ```
-   npx wrangler secret put GARMIN_API_KEY
-   npx wrangler secret put RELAY_TOKEN
-   ```
-   - `GARMIN_API_KEY`: your Garmin Personal API key from Garmin
-     Connect Web > Settings > Personal API Key. Same key the PC
-     test script uses. It lives only here — never on the ESP32.
-   - `RELAY_TOKEN`: any random string, e.g. 32 characters from a
-     password generator. This is what the ESP32 sends in the
-     `X-Relay-Token` header. Rotate it by changing it in both
-     places if it ever leaks.
-4. Test it (replace the URL and token):
-   ```
-   curl https://garmin-epd-relay.<your-subdomain>.workers.dev/health
-   curl -H "X-Relay-Token: <your-relay-token>" "https://garmin-epd-relay.<your-subdomain>.workers.dev/activities?startDate=2026-11-29&endDate=2026-12-04"
-   curl -H "X-Relay-Token: <your-relay-token>" "https://garmin-epd-relay.<your-subdomain>.workers.dev/ytd"
-   ```
-   `/health` should return `{"ok":true}`. The activities call
-   should return a JSON array (empty `[]` if no activities in
-   that week — that is a valid answer). `/ytd` returns
-   `{"year":2026,"ytdDistanceM":...,"ytdCount":...}` — the summed
-   distance of every activity from Jan 1 to today, all sports.
+## Existing deployment: `garmin-proxy`
 
-## Redeploying after a code change
+The deployed Worker for this project is named **`garmin-proxy`**
+(`garmin-proxy.gregholekamp.workers.dev`). The name is legacy; the
+backend is now Intervals.icu.
 
-Only `worker/src/index.js` changes. Redeploy the same way you
-deployed the first time — dashboard "Edit code", paste the new
-file, Deploy — or `npx wrangler deploy` from this folder. A
-redeploy does **not** clear the secrets; `GARMIN_API_KEY` and
-`RELAY_TOKEN` stay set, and the ESP32 setup page needs no change.
-5. On the ESP32 setup page, enter:
-   - **Worker URL:** the full `/activities` URL, e.g.
-     `https://garmin-epd-relay.<your-subdomain>.workers.dev/activities`
-   - **Relay token:** the same `RELAY_TOKEN` value.
-   Save, and the device reboots and fetches through the Worker.
+Do **not** redeploy this folder with `npx wrangler deploy` unless
+you first change `wrangler.toml` to name `garmin-proxy` — as
+checked in, it names `garmin-epd-relay`, so wrangler would create
+or update the wrong Worker.
 
-## Rotating the Garmin key
+To update the existing Worker:
 
-The key lasts at most 1 year. When Garmin emails that it is
-about to expire, create a new key on Garmin Connect Web, then:
+1. In Intervals.icu, open **Settings** and copy the personal API
+   key from the developer/API section. Treat it like a password;
+   do not paste it into chat, the ESP32 setup page, or this repo.
+2. In Cloudflare, open **Workers & Pages → `garmin-proxy` →
+   Settings → Variables and Secrets**.
+3. Add a secret named **`INTERVALS_API_KEY`** with that key.
+   Leave the existing **`RELAY_TOKEN`** secret in place unless you
+   are deliberately rotating it in both the Worker and the ESP32
+   setup page at the same time.
+4. Open **Workers & Pages → `garmin-proxy` → Edit code**, replace
+   the code with `worker/src/index.js`, and deploy.
+5. Flash the updated ESP32 firmware. The saved Worker URL and
+   relay token on the device do not need to change.
+
+The old `GARMIN_API_KEY` secret can be deleted from the Worker
+after the Intervals.icu version is verified. Nothing reads it any
+more.
+
+## Test it
+
+Replace the token with the relay token already saved on the ESP32:
+
+```bash
+curl https://garmin-proxy.gregholekamp.workers.dev/health
+
+curl -H "X-Relay-Token: <your-relay-token>" \
+  "https://garmin-proxy.gregholekamp.workers.dev/activities?startDate=2026-11-30&endDate=2026-12-12&statsStartDate=2026-11-30&statsEndDate=2026-12-06"
+
+curl -H "X-Relay-Token: <your-relay-token>" \
+  "https://garmin-proxy.gregholekamp.workers.dev/ytd?year=2026&endDate=2026-12-12"
 ```
-npx wrangler secret put GARMIN_API_KEY
-npx wrangler deploy
+
+`/health` returns `{"ok":true}`. `/activities` returns a normalized
+JSON array (empty `[]` is valid). `/ytd` returns
+`{"year":2026,"ytdDistanceM":...,"ytdCount":...}`.
+
+## What the Worker does
+
+- Calls `GET /api/v1/athlete/0/activities` on Intervals.icu.
+  Athlete `0` means the owner of the API key, so no athlete ID is
+  configured. Personal-key auth is HTTP Basic with username
+  `API_KEY` and the key as the password.
+- Requests only the fields the display needs.
+- For the previous Mon–Sun stats week, also calls
+  `activity-power-curves.json` with `secs=1` and attaches each
+  ride's actual best 1-second watts as `maxWatts`. It does not use
+  `icu_pm_p_max`, which is a modelled Pmax rather than the peak
+  actually recorded.
+- Extracts Zone 2 seconds from the `Z2` entry in
+  `icu_zone_times`.
+- Only reports average/max/Zone 2 power for activities with
+  `device_watts: true`, so estimated power does not masquerade as
+  power-meter data.
+- Sums YTD distance server-side so the ESP32 never receives a year
+  of activities.
+
+## Rotating secrets
+
+- **Intervals.icu key:** generate a replacement in Intervals.icu
+  Settings, update `INTERVALS_API_KEY` on `garmin-proxy`, deploy,
+  verify, then revoke the old key if Intervals.icu offers that
+  option. No ESP32 change.
+- **Relay token:** change `RELAY_TOKEN` on the Worker and the
+  relay-token field on the ESP32 setup page together. Until both
+  match, the display shows “Relay token rejected - check Setup”.
+
+## Tests
+
+```bash
+node --test worker/index.test.mjs
 ```
-No ESP32 change is needed — the key is not on the device.
 
-## What the Worker sees
-
-Only the two secrets above, plus the date range the ESP32 asks
-for. It returns Garmin's activity summary array unchanged. It
-does not log, store, or share anything.
+The tests mock Intervals.icu and cover normalization, measured vs
+estimated power, 1-second max power, distinct auth failures, and
+YTD summing.

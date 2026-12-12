@@ -1,9 +1,9 @@
 #pragma once
-// garmin-epd — shared config (no secrets in this file).
+// garmin-epd (legacy name) — shared config, no secrets in this file.
 // Settings (Wi-Fi, Worker URL + relay token, timezone, second
 // refresh hour) live in Preferences (NVS) and are entered on the web
 // setup page at http://192.168.4.1/setup. There is no secrets.h
-// file any more. The Garmin key lives only as a Worker secret.
+// file. The Intervals.icu key lives only as a Worker secret.
 
 // ---------- Display ----------
 // 7.5" 800x480 B/W. GDEY075T7 driver covers both the Good Display
@@ -85,7 +85,9 @@
 #endif
 
 // ---------- Time ----------
-// America/Chicago. Week starts Sunday. Refresh is twice a day —
+// America/Chicago. The calendar grid starts Sunday; the stats
+// panel shows the previous completed Monday-Sunday week. Refresh
+// is twice a day —
 // midnight, plus a second refresh at the hour set on the setup page
 // (default 16:00, see DEFAULT_SECOND_REFRESH_HOUR below). These are
 // only the defaults: the stored Preferences values win once the
@@ -100,20 +102,18 @@
 #define METERS_PER_MILE 1609.344
 #define METERS_PER_FOOT 0.3048
 
-// ---------- Garmin (via Cloudflare Worker relay) ----------
-// The device fetches only this week's activities (Sunday local date
-// through today, via startDate/endDate) from the Worker in worker/,
-// which does the Garmin Personal API calls (token + activity search)
-// with TLS 1.3. The ESP32 cannot call Garmin directly: Garmin
-// requires TLS 1.3 and this device's Arduino mbedTLS build only
-// speaks TLS 1.2 (proven Dec 4, 2026). No per-ride calls — Zone 2
-// time comes from powerTimeInZone_2 in the search summary itself.
-// The business Garmin Connect Developer Program is NOT used here; it
-// is enterprise-only. The Worker uses the free Personal API for one
-// person's own data; the key is a Worker secret, never on the device.
-// The Worker URL + relay token are entered on the setup page and
-// stored in Preferences — there is no secrets.h file any more.
-#define GARMIN_ACTIVITIES_PER_PAGE 50
+// ---------- Intervals.icu (via Cloudflare Worker relay) ----------
+// The device asks the Worker for the union of the current month
+// (calendar dots, through today) and the previous Mon-Sun week
+// (all right-hand stats). The Worker calls Intervals.icu with the
+// personal API key held as its INTERVALS_API_KEY secret, requests
+// only the needed fields, adds actual 1-second max power from the
+// activity power curves, and returns a small normalized array.
+// Intervals.icu accepts TLS 1.2, so the relay is kept for key
+// custody, not protocol translation: a personal Intervals.icu key
+// has full account access and does not belong on the ESP32 or its
+// local HTTP setup page. The Worker URL + relay token are entered
+// on the setup page and stored in Preferences.
 
 // ---------- Web preview (no e-paper needed) ----------
 // With WEB_PREVIEW_ENABLED set to 1, the ESP32 serves the exact
@@ -127,10 +127,7 @@
 // The open Wi-Fi access point named WEB_PREVIEW_AP_SSID at
 // 192.168.4.1 is started ONLY in setup mode (no credentials stored
 // yet), because the device cannot join home Wi-Fi until you give it
-// the SSID/password. After setup there is no AP: AP+STA mode was
-// suspected of interfering with the outbound TLS connection to
-// Garmin (token exchange HTTP -1, while the same key worked from a
-// PC on the same network).
+// the SSID/password. After setup there is no AP.
 // WEB_PREVIEW_DRAW_EPAPER: in preview mode, also draw to the panel.
 // Leave 0 while you have no panel attached — e-paper init can stall
 // waiting on the BUSY pin with nothing connected. Set to 1 once the

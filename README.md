@@ -1,21 +1,23 @@
-# garmin-epd
+# garmin-epd (legacy name) — Intervals.icu e-paper calendar
 
-A daily Garmin + calendar display for a desk or wall. Built for VS Code + PlatformIO.
+A daily Intervals.icu + calendar display for a desk or wall. Built
+for VS Code + PlatformIO. The project, device, and Worker names
+still say "garmin" from the previous data source; they are kept so
+existing device settings and the deployed Worker URL keep working.
 
-> This project used to pull its weekly stats from Strava. Strava made
-> its API subscriber-only in June 2026, so the Strava route is dead
-> unless the app owner pays for a subscription. It now uses Garmin's
-> free Personal API instead (see "Garmin setup" below). The display,
-> calendar, and web preview are unchanged — only the data source
-> changed.
+> This project has pulled from Strava, then Garmin. It now uses
+> Intervals.icu (see "Intervals.icu setup" below). The display,
+> calendar, and web preview are unchanged — the data source and
+> the stats period changed.
 
 **Hardware:** DFRobot FireBeetle 2 ESP32-E + 7.5" e-paper (800×480, black/white) + DESPI-C02 adapter, powered by 3× AA batteries.
 
 **What it shows, twice a day — at midnight, and at 4 PM (configurable):**
 - Left: a generic month calendar, Sunday start, today highlighted, with the date and day of week in the header
-- Right: this week (Sunday–Saturday, miles) — total distance, total time, elevation
-- Cycling focus: max power this week, hours in Zone 2, avg power, longest ride
-- Pie chart of **time by sport** (moving time, not distance) — Cycling / Running / Swimming / Other. Slices with no time that week are hidden, so a ride-only week shows a single slice.
+- Right: the **previous completed Monday–Sunday week** (miles) — total distance, total time, elevation, plus current YTD distance. Monday morning it rolls to the week that just ended and then holds those numbers all week, so weekend mileage stays on display instead of resetting to a near-empty current week.
+- Cycling focus for that same previous week: max power, hours in Zone 2, avg power, longest ride
+- Donut chart of **time by sport** for that week (moving time, not distance) — Swim / Ride / Run / Other. Slices with no time that week are hidden, so a ride-only week shows a single ring.
+- Calendar activity dots and YTD distance still include the current day; only the weekly stats are last week.
 
 ![Sample layout](docs/sample-layout.webp)
 
@@ -74,7 +76,7 @@ Full notes in [docs/wiring.md](docs/wiring.md).
 
 Rough budget, twice-daily refresh:
 - Sleep: ~15–20 µA total (ESP32 ~13 µA + LDO ~2 µA + hibernated panel) ≈ 0.5 mAh/day
-- Wake: ~25 s at ~100 mA for Wi-Fi + Garmin + full refresh ≈ 0.7 mAh per refresh, twice a day ≈ 1.4 mAh/day
+- Wake: ~25 s at ~100 mA for Wi-Fi + Intervals.icu relay + full refresh ≈ 0.7 mAh per refresh, twice a day ≈ 1.4 mAh/day
 - Total: ~2.0 mAh/day
 
 In practice, with self-discharge, cold, and Wi-Fi retries, expect 2–3 years on a set of alkalines. For reference, the same board + panel on 4× AAA (about 6.6 Wh, roughly half the usable energy of 3× AA) runs about 2 years, so 3× AA at ~1.5× the usable energy lasting longer is consistent. Lithium AAs hold their voltage flatter than alkalines and do better in the cold, if you want the best case.
@@ -85,7 +87,7 @@ There is no battery-percentage readout in this build, by design: the regulator h
 
 1. Install [VS Code](https://code.visualstudio.com/) and the **PlatformIO IDE** extension.
 2. Clone / download this repo and open the folder in VS Code.
-3. There is no secrets file to fill in any more — Wi-Fi, the Worker URL + relay token, timezone and refresh hour are entered on the device's web setup page after flashing (see "First-time setup" below). Do not create a `secrets.h`: the firmware does not read one. The Garmin key is a Cloudflare Worker secret (see "Garmin setup").
+3. There is no secrets file to fill in — Wi-Fi, the Worker URL + relay token, timezone and refresh hour are entered on the device's web setup page after flashing (see "First-time setup" below). Do not create a `secrets.h`: the firmware does not read one. The Intervals.icu key is a Cloudflare Worker secret (see "Intervals.icu setup").
 4. Plug the FireBeetle in over USB-C.
 5. In VS Code: **PlatformIO: Upload** (or `pio run -t upload` in the terminal).
 6. Open the serial monitor at 115200. On first boot the board has no settings yet, so it comes up in setup mode (see below) instead of fetching. Once set up, on success the display draws, then the board deep sleeps until the next scheduled refresh (midnight or the second refresh hour). On failure it draws an error box and retries in 1 hour.
@@ -98,16 +100,16 @@ No Wi-Fi password, Worker URL, relay token, or other setting is
 hard-coded into the firmware. Settings are stored in Preferences
 (NVS) on the device and entered on a web page served by the ESP32
 itself — the same pattern as the Portal e-ink calendar (plug in USB,
-the access point comes up, open the page). The Garmin key itself is
+the access point comes up, open the page). The Intervals.icu key itself is
 not entered here at all — it lives only as a secret on the
-Cloudflare Worker (see "Garmin setup" below).
+Cloudflare Worker (see "Intervals.icu setup" below).
 
 **First boot (no settings stored yet):**
 1. Flash the firmware and power the board over USB.
-2. The board starts its open Wi-Fi access point **`garmin-epd`** and serves the setup page instead of fetching Garmin data. The e-paper (if attached) shows a "No setup yet" message.
+2. The board starts its open Wi-Fi access point **`garmin-epd`** and serves the setup page instead of fetching Intervals.icu data. The e-paper (if attached) shows a "No setup yet" message.
 3. On a phone or laptop, join the Wi-Fi network **garmin-epd** (no password).
 4. Open **http://192.168.4.1/setup** in a browser (the preview page at `/` redirects there in setup mode).
-5. Enter the settings and press **Save settings**. The device reboots and fetches Garmin.
+5. Enter the settings and press **Save settings**. The device reboots and fetches Intervals.icu data through the Worker.
 
 **Fields on the setup page (`/setup`):**
 
@@ -115,7 +117,7 @@ Cloudflare Worker (see "Garmin setup" below).
 |---|---|---|
 | Wi-Fi SSID | Your home Wi-Fi network name | — (required) |
 | Wi-Fi password | Your home Wi-Fi password | — (required; stored, never shown back) |
-| Cloudflare Worker URL | Full /activities URL from the deployed Worker, e.g. `https://garmin-epd-relay.<your-subdomain>.workers.dev/activities` | — (required) |
+| Cloudflare Worker URL | Full /activities URL from the deployed Worker, e.g. `https://garmin-proxy.<your-subdomain>.workers.dev/activities` | — (required) |
 | Relay token | The same RELAY_TOKEN secret set on the Worker | — (required; stored, never shown back) |
 | Timezone | POSIX TZ string, e.g. `CST6CDT,M3.2.0,M11.1.0` for America/Chicago | America/Chicago |
 | Second refresh hour (0–23) | Evening refresh hour; see "Refresh schedule" below | 16 (4 PM) |
@@ -144,10 +146,11 @@ credentials at boot, the Setup link / `/setup` route while the
 preview is up, and "Forget saved settings".
 
 **Refresh schedule:** the display refreshes twice a day — at
-**midnight** (fixed, rolls the day over and picks up any new Garmin
-activities) and at the **second refresh hour** (default 16:00, set on
-the setup page). Most rides finish by about 3 PM, so the 4 PM
-refresh means the evening display already reflects that day's ride.
+**midnight** (fixed; Monday midnight rolls the stats panel to the
+week that just ended) and at the **second refresh hour** (default
+16:00, set on the setup page). The second refresh updates calendar
+dots, YTD, and any late syncs or edits to last week; it does not
+pull current-week activities into the weekly stats.
 In battery mode the device deep-sleeps between refreshes, waking for
 whichever comes next. In preview mode, which stays awake, it checks
 the clock every 30 seconds and re-fetches at those times, as well as
@@ -157,9 +160,8 @@ on manual Refresh. Setting the second hour to 0 means midnight only
 **More than one device on the same home Wi-Fi:** on the home
 network each device is a normal DHCP client (no fixed IP), each
 keeps its own Preferences, and the Worker relay is stateless per
-request (a fresh 24-hour Garmin token per Worker call, no refresh
-token to race over), so two devices pulling the same Garmin
-account just make duplicate reads. Each device also gets
+request, so two devices pulling the same Intervals.icu account
+just make duplicate reads. Each device also gets
 its own mDNS name (`garmin-epd-` + chip ID, see below), so they
 do not collide on the network. The only shared identifier is the
 setup-mode access point: every device in setup broadcasts the
@@ -175,14 +177,14 @@ With `WEB_PREVIEW_ENABLED` set to 1 in `include/config.h` (the default), the ESP
 2. Stay on your home Wi-Fi — do not join any ESP32 network.
 3. Open **http://&lt;mdns-name&gt;.local/** in a browser, e.g. `http://garmin-epd-a1b2.local/`. The exact name is printed on Serial at boot, along with the DHCP IP, which works as a fallback if `.local` does not resolve on your computer.
 
-The page shows the exact 800×480 image the e-paper panel would show, at native size — 1:1 pixels, no scaling — served as a 1-bit BMP (`/display.bmp`). A **Refresh from Garmin** link re-fetches the week and redraws it, and a **Setup** link opens the setup page. In preview mode the display also re-fetches by itself at the scheduled refresh times (midnight and the second refresh hour), not only on manual Refresh.
+The page shows the exact 800×480 image the e-paper panel would show, at native size — 1:1 pixels, no scaling — served as a 1-bit BMP (`/display.bmp`). A **Refresh from Intervals.icu** link re-fetches the data and redraws it, and a **Setup** link opens the setup page. In preview mode the display also re-fetches by itself at the scheduled refresh times (midnight and the second refresh hour), not only on manual Refresh.
 
 How it works: all the drawing code in `src/main.cpp` now takes an `Adafruit_GFX &`, so `drawFrame()` draws the same frame once to the e-paper and once to an in-memory `GFXcanvas1` (800×480, 1-bit). The web server streams that canvas as a BMP. The e-paper path is unchanged.
 
 Notes:
 - Preview mode stays awake to serve the page, so it does **not** deep sleep. Use USB power, not the 3× AA pack, while previewing.
 - With no panel attached, the e-paper is skipped in preview mode (`WEB_PREVIEW_DRAW_EPAPER` is 0 by default) — e-paper init can stall on the BUSY pin with nothing connected. Once the panel is wired, set it to 1 if you want both the panel and the web page, or set `WEB_PREVIEW_ENABLED` to 0 for normal battery-powered daily operation.
-- The ESP32 is in station mode only in preview (no access point after setup). The access point at 192.168.4.1, SSID `garmin-epd`, exists only in setup mode, when no credentials are stored yet. AP+STA mode was removed in favour of station-only. It was once suspected of causing the Garmin HTTP -1; that turned out to be TLS 1.3, not AP+STA (see "Garmin setup"). The mDNS name is unique per device (`garmin-epd-` + chip ID), so multiple devices on the same home Wi-Fi do not collide.
+- The ESP32 is in station mode only in preview (no access point after setup). The access point at 192.168.4.1, SSID `garmin-epd`, exists only in setup mode, when no credentials are stored yet. AP+STA mode was removed in favour of station-only. The mDNS name is unique per device (`garmin-epd-` + chip ID), so multiple devices on the same home Wi-Fi do not collide.
 
 ## ESP32-S3 Supermini build
 
@@ -247,90 +249,81 @@ What changes in the `ezsbc_portal` env (see `platformio.ini` and `include/config
 
 Flashing this env wipes the Portal firmware. Re-flash the Portal repo to restore it. Battery-life results on the ezsbc board do not transfer to the FireBeetle build — its sleep current is different.
 
-## Garmin setup
+## Intervals.icu setup
 
-This build uses Garmin's **Personal API** — free, for one person's own
-data, no application or approval step. It does **not** use the business
-Garmin Connect Developer Program, which is enterprise-only and does not
-support personal use.
+The data source is Intervals.icu. The ESP32 does not call it
+directly, even though Intervals.icu accepts TLS 1.2: a personal
+Intervals.icu API key has full account access, so it does not
+belong on the ESP32 or on its local HTTP setup page. The existing
+Cloudflare Worker (`garmin-proxy`, legacy name) holds the key as
+its `INTERVALS_API_KEY` secret and returns only the normalized
+activity fields this display needs. The ESP32 authenticates to the
+Worker with the relay token already saved in its setup.
 
-**The ESP32 does not call Garmin directly.** Its Arduino mbedTLS build
-only speaks TLS 1.2, and `personal.connectapi.garmin.com` requires
-TLS 1.3 — proven Dec 4, 2026: TLS 1.2 fails with a protocol_version
-fatal alert, TLS 1.3 succeeds, on the same PC/network, while Python
-(OpenSSL) succeeds and Windows curl (schannel) and the ESP32
-(mbedTLS) both fail. A Cloudflare Worker in `worker/` does the
-TLS 1.3 part: it exchanges the key for a 24-hour token and fetches
-the activity search, then hands the ESP32 the same JSON over HTTPS
-to Cloudflare's edge, which the ESP32 can reach over TLS 1.2.
-
-1. Sign in to Garmin Connect on the web (connect.garmin.com).
-2. Open the Personal API Key page (Garmin Connect Web > Settings >
-   Personal API Key, or connect.garmin.com/app/settings/personalApiToken).
-3. Select **Create Key**, read and accept the terms, choose an
-   expiration period — pick **1 year**, the longest — and select Create.
-4. Copy the key immediately: it is shown only once. Treat it like a
-   password. If you lose it, delete it on Garmin Connect Web and
-   generate a new one. Garmin emails you about a week before it
-   expires.
-5. Deploy the Worker (see `worker/README.md`): `npx wrangler deploy`,
-   then set its two secrets — `GARMIN_API_KEY` (this key) and
-   `RELAY_TOKEN` (any random string) — with `wrangler secret put`.
-6. Enter the Worker URL and relay token on the device's setup page
-   (see "First-time setup" above) — no file to edit, no re-upload
-   needed just to change them.
-7. Save — the device reboots and fetches through the Worker. On every
-   wake after that the Worker exchanges the key for a fresh 24-hour
-   access token (the token endpoint returns the token as plain text,
-   not JSON; there are no refresh tokens).
-
-### Key expiry — no permanent key exists
-
-A Personal API key lasts at most **1 year** (30 / 90 / 180 days /
-1 year, chosen at creation). It is shown only once and cannot be
-auto-renewed — creating a new one is a manual, logged-in Garmin
-Connect Web flow. Only the annual key rotation is manual: the
-24-hour access token **is** auto-renewed by the Worker on each call.
-
-- **Reminder:** Garmin emails you about a week before the key
-  expires. Note the creation date when you make the key — the expiry
-  is 1 year from then.
-- **When it expires:** the next refresh fails and the display and
-  preview page show a distinct error — **"Garmin key expired or
-  invalid"** — instead of a generic auth failure, and the serial log
-  says the key expired or invalid. The display keeps the last good
-  image and retries in 1 hour, as with any failed refresh.
-- **Replacing it:** create a new key on Garmin Connect Web, then on
-  your computer run `npx wrangler secret put GARMIN_API_KEY` from
-  the `worker/` folder and `npx wrangler deploy`. No ESP32 change,
-  no setup-page change, no reflash.
-
-Optional check first, on your computer:
-```bash
-pip install requests
-python3 scripts/get_garmin_token.py
-```
-Paste the key when prompted. It prints this week's activities as the
-ESP32 will see them — date, type, distance, moving time, elevation,
-avg/max power, Zone 2 seconds — so you can confirm the numbers before
-flashing. You can also test the deployed Worker directly:
-```bash
-curl -H "X-Relay-Token: <your-relay-token>" "https://garmin-epd-relay.<your-subdomain>.workers.dev/activities?startDate=2026-11-29&endDate=2026-12-04"
-```
+1. In Intervals.icu, open **Settings** and copy the personal API
+   key from the developer/API section. Treat it like a password.
+2. Optional check on your computer first:
+   ```bash
+   python3 scripts/check_intervals.py
+   ```
+   Paste the key when prompted. It prints the previous Mon–Sun
+   week as the display will see it. The key is not written to disk.
+3. Update the Worker following `worker/README.md`: add the
+   `INTERVALS_API_KEY` secret to the existing `garmin-proxy`
+   Worker, paste in the new `worker/src/index.js`, and deploy.
+   Leave `RELAY_TOKEN` unchanged unless rotating it in both places.
+   Do not use `npx wrangler deploy` from `worker/` as checked in —
+   `wrangler.toml` names a different Worker (`garmin-epd-relay`).
+4. Flash the updated firmware. The Worker URL and relay token
+   already saved on the device stay valid; no setup-page change is
+   needed.
+5. After the new source is verified, the old `GARMIN_API_KEY`
+   Worker secret can be deleted. Nothing reads it.
 
 ### How the numbers are computed
 
-- **Week:** Sunday (local date) through today. Computed on-device from NTP time.
-- **Total distance / time / elevation:** summed from `GET /activities?startDate=<Sunday>&endDate=<today>` on the Worker, which fetches `/activitylist-service/activities/search/activities` from `https://personal.connectapi.garmin.com` — one page of `SummarizedActivityDTO` records, with `distance` (metres), `movingDuration` (seconds), `elevationGain` (metres).
-- **Max power:** the highest `maxPower` across this week's rides. **Avg power:** `avgPower` weighted by each ride's `movingDuration`.
-- **Zone 2 time:** summed from each ride's `powerTimeInZone_2` field in the same search summary — seconds in power zone 2, using Garmin's power zones. No extra per-ride calls and no FIT parsing, unlike the old Strava version (which needed a zones call per ride). Requires a power meter; if a ride has no power data the fields are null and the display shows `--`.
-- **Pie chart:** by `movingDuration` per sport, not distance. That is why a 1-hour swim still shows up next to a 6-hour ride. Sport mapping from `activityType.typeKey`: cycling / road_biking / mountain_biking / indoor_cycling / virtual_ride → Cycling, running / trail_running / treadmill_running / track_running / indoor_running → Running, swimming / lap_swimming / open_water_swimming → Swimming, everything else → Other.
-- **Calls:** 2 per wake (token + activity search, both done by the Worker). Garmin publishes no rate limit for the Personal API; 2 calls a day is far inside any reasonable limit. The ESP32 makes 1 call per wake, to the Worker.
+- **Stats week:** the previous completed Monday–Sunday week,
+  local dates, computed on-device from NTP time. On Monday Dec 14,
+  2026 the panel shows Mon Dec 7–Sun Dec 13; it holds that range
+  until Monday Dec 21. The left calendar stays Sunday–Saturday.
+- **Calendar dots / YTD:** current month through today for dots;
+  Jan 1 through today for YTD distance. Those still move during
+  the current week.
+- **Fetch range:** the Worker is asked for the union of the
+  current month and the stats week, so a stats week crossing a
+  month or year boundary still works. Activities outside the
+  stats week are used for dots only.
+- **Total distance / time / elevation:** summed over the stats
+  week from Intervals.icu `distance` (metres), `moving_time`
+  (seconds, falling back to `elapsed_time`), and
+  `total_elevation_gain` (metres).
+- **Max power:** actual best 1-second watts in the stats week,
+  from Intervals.icu `activity-power-curves.json` with `secs=1`.
+  Not `icu_pm_p_max` — that is a modelled Pmax, not a recorded peak.
+- **Avg power:** `icu_average_watts`, weighted by recording time.
+- **Zone 2 time:** the `Z2` entry in each ride's
+  `icu_zone_times`, using the power zones configured in
+  Intervals.icu. Set FTP/zones there; Garmin's zones no longer
+  matter to this display.
+- **Measured power only:** average/max/Zone 2 are reported only
+  for activities with `device_watts: true`. Estimated power shows
+  as `--` rather than masquerading as power-meter data.
+- **Donut:** by moving time per sport, not distance. Sport mapping
+  from Intervals.icu `type`: Ride / VirtualRide /
+  MountainBikeRide / GravelRide / EBikeRide / EMountainBikeRide /
+  TrackRide / TrackCycling / Cyclocross / Handcycle / Velomobile
+  → Ride, Run / TrailRun / VirtualRun → Run, Swim /
+  OpenWaterSwim / VirtualSwim → Swim, everything else → Other.
+- **Calls:** the ESP32 makes two calls per wake to the Worker
+  (`/activities`, `/ytd`). The Worker makes two or three
+  Intervals.icu calls: activities, 1-second power curves for the
+  stats week, and YTD activities. Athlete id `0` means the key
+  owner, so no athlete ID is configured anywhere.
 
 ## Changing things
 
 - **Units:** miles / feet / watts are in `include/config.h` and the labels in `src/main.cpp`. Change both together.
-- **Week start:** Sunday is hard-coded in `sundayEpoch()` in `src/main.cpp`. For Monday, subtract `(tm_wday + 6) % 7` days instead of `tm_wday`.
+- **Stats period:** previous completed Mon–Sun week, computed in `previousWeekStartTm()` / `previousWeekEndTm()` in `src/main.cpp`. The calendar grid's Sunday start is separate, in `drawCalendar()`.
 - **Refresh schedule:** midnight (fixed) plus a second refresh hour, default 16 (4 PM), set on the setup page (`/setup`) and stored in Preferences. `DEFAULT_SECOND_REFRESH_HOUR` in `include/config.h` is only the default used before the device has been set up. In battery mode the device sleeps until the next of the two times after each successful refresh.
 - **Panel variant:** if your panel is the older GDEW075T7 (EK79655), change the driver in `src/main.cpp` from `GxEPD2_750_GDEY075T7` to `GxEPD2_750_T7` and rebuild.
 - **Layout:** `drawHeader()`, `drawCalendar()`, and `drawStatsAndPie()` in `src/main.cpp` own the 800×480 layout. The sample image in `docs/sample-layout.webp` is the target to match.
@@ -341,12 +334,12 @@ curl -H "X-Relay-Token: <your-relay-token>" "https://garmin-epd-relay.<your-subd
 |---|---|
 | Display stays blank / white | Wiring, or DESPI-C02 RESE switch not on 0.47. Check BUSY is wired — the driver waits on it. |
 | “WiFi failed” on serial | SSID / password saved on the setup page (Preferences), or 5 GHz-only network (ESP32 is 2.4 GHz only). |
-| “Garmin key expired or invalid” | The Personal API key is bad, deleted, or has expired (max 1 year, see "Key expiry" above). Create a new key on Garmin Connect Web, then `npx wrangler secret put GARMIN_API_KEY` from `worker/` and `npx wrangler deploy`. No ESP32 change. |
-| “Relay token rejected - check Setup” | The relay token on the setup page does not match the Worker's RELAY_TOKEN secret. Check it in Setup, or reset it with `npx wrangler secret put RELAY_TOKEN` and deploy. |
-| “Garmin relay failed” | The Worker call failed for another reason (not 401). Check the serial log for the HTTP code, and test the Worker directly with curl (see "Garmin setup"). A 502 from the Worker means Garmin's side failed. |
-| “Garmin parse failed” | Garmin returned something the ESP32 could not parse (or nothing at all). Check the serial log for the HTTP code first. |
-| Totals look low / empty week | The search only returns activities that started between Sunday and today (local dates). Activities recorded on a device that has not synced to Garmin Connect yet are not in the API at all. |
-| Z2 shows `--` | No power meter on those rides, or no power zones set in Garmin Connect. Zone 2 here is Garmin's power zones, not Strava's, so the numbers can differ slightly from what Strava used to show. |
+| “Intervals.icu key invalid” | The `INTERVALS_API_KEY` secret on the `garmin-proxy` Worker is missing or wrong. Fix it in Cloudflare (see `worker/README.md`) and redeploy the Worker code. No ESP32 change. |
+| “Relay token rejected - check Setup” | The relay token on the setup page does not match the Worker's RELAY_TOKEN secret. Make them match in Cloudflare and Setup. |
+| “Intervals relay failed” | The Worker call failed for another reason. Check the serial log for the HTTP code, and test the Worker directly with curl (see `worker/README.md`). A 502 from the Worker means Intervals.icu's side failed. |
+| “Intervals parse failed” | The Worker returned something the ESP32 could not parse. Check the serial log and the Worker `/activities` response. |
+| Totals look low / empty week | The stats panel is last Mon–Sun, not the current week — check the date range heading the panel. Activities that have not synced into Intervals.icu are not in the API at all. |
+| Z2 shows `--` | No measured power (`device_watts`) on last week's rides, or no power zones/FTP set in Intervals.icu. Zone 2 here uses Intervals.icu zones. |
 | Upload fails | Board is in deep sleep. Hold BOOT, tap RST, release BOOT, upload. |
 | Short battery life | Generic DevKit, an added LED, or a regulator with high quiescent current. See Power above. |
 
@@ -354,12 +347,11 @@ curl -H "X-Relay-Token: <your-relay-token>" "https://garmin-epd-relay.<your-subd
 
 ```
 platformio.ini            PlatformIO + VS Code project (FireBeetle 2 ESP32-E)
-src/main.cpp              All firmware: Wi-Fi, NTP, Garmin, calendar, pie chart, sleep, web preview
-include/config.h          Pins, timezone, refresh hour, Garmin limits, web preview (no secrets)
+src/main.cpp              All firmware: Wi-Fi, NTP, Intervals.icu relay, calendar, donut, sleep, web preview
+include/config.h          Pins, timezone, refresh hour, Intervals.icu notes, web preview (no secrets)
 include/secrets.h.example Note only: secrets.h is gone — settings live in Preferences, entered on the setup page
-scripts/get_garmin_token.py  Garmin Personal API key check + week preview
-scripts/test_garmin_tls.py  TLS 1.2 vs 1.3 test against personal.connectapi.garmin.com
-worker/                   Cloudflare Worker relay (src/index.js, wrangler.toml, README.md)
+scripts/check_intervals.py  Intervals.icu key check + previous-week preview
+worker/                   Cloudflare Worker relay (src/index.js, index.test.mjs, wrangler.toml, README.md)
 docs/sample-layout.webp   Target layout, sample week
 docs/wiring.md            Wiring + low-power notes
 ```
