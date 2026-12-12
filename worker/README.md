@@ -13,7 +13,7 @@ normalized activity data and nothing else.
 ## Existing deployment: `garmin-proxy`
 
 The deployed Worker for this project is named **`garmin-proxy`**
-(`garmin-proxy.gregholekamp.workers.dev`). The name is legacy; the
+(`garmin-proxy.<CLOUDFLARE_USER_NAME>.workers.dev`). The name is legacy; the
 backend is now Intervals.icu.
 
 Do **not** redeploy this folder with `npx wrangler deploy` unless
@@ -46,13 +46,13 @@ more.
 Replace the token with the relay token already saved on the ESP32:
 
 ```bash
-curl https://garmin-proxy.gregholekamp.workers.dev/health
+curl https://garmin-proxy.<CLOUDFLARE_USER_NAME>.workers.dev/health
 
 curl -H "X-Relay-Token: <your-relay-token>" \
-  "https://garmin-proxy.gregholekamp.workers.dev/activities?startDate=2026-11-30&endDate=2026-12-12&statsStartDate=2026-11-30&statsEndDate=2026-12-06"
+  "https://garmin-proxy.<CLOUDFLARE_USER_NAME>.workers.dev/activities?startDate=2026-11-30&endDate=2026-12-12&statsStartDate=2026-11-30&statsEndDate=2026-12-06"
 
 curl -H "X-Relay-Token: <your-relay-token>" \
-  "https://garmin-proxy.gregholekamp.workers.dev/ytd?year=2026&endDate=2026-12-12"
+  "https://garmin-proxy.<CLOUDFLARE_USER_NAME>.workers.dev/ytd?year=2026&endDate=2026-12-12"
 ```
 
 `/health` returns `{"ok":true}`. `/activities` returns a normalized
