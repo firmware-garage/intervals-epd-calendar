@@ -217,6 +217,9 @@ static bool refreshRequested = false;
 static time_t lastAutoRefreshEpoch = 0;
 static unsigned long lastPreviewCheckMs = 0;
 static unsigned long lastWifiCheckMs = 0;
+// LiPo voltage in mV, sampled once per render (see sampleBattery).
+// -1 = no battery sense on this board; gauge shows "--".
+static int g_batteryMv = -1;
 
 static bool readSettingsNamespace(const char* ns) {
   Preferences prefs;
@@ -654,6 +657,49 @@ static int daysInMonth(int y, int m) {  // m: 0-11
   return dm[m];
 }
 
+// Sample the LiPo through the FireBeetle's onboard 1M/1M divider
+// on BATTERY_ADC_PIN. Median of 9, same as the USB sense, because
+// Wi-Fi TX bursts make single ADC reads jumpy.
+static void sampleBattery() {
+#if BATTERY_ADC_PIN >= 0
+  analogReadResolution(12);
+  analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_11db);
+  int samples[9];
+  for (int i = 0; i < 9; i++) {
+    samples[i] = analogReadMilliVolts(BATTERY_ADC_PIN);
+    delay(2);
+  }
+  for (int i = 0; i < 9; i++)
+    for (int j = i + 1; j < 9; j++)
+      if (samples[j] < samples[i]) {
+        int t = samples[i]; samples[i] = samples[j]; samples[j] = t;
+      }
+  g_batteryMv = samples[4] * 2;  // onboard divider is 1M/1M
+  Serial.printf("Battery: %d mV\n", g_batteryMv);
+#else
+  g_batteryMv = -1;
+#endif
+}
+
+// Rough LiPo state of charge from resting voltage. The discharge
+// curve is flat in the middle, so this is a gauge, not a meter:
+// good enough to know when to charge, not to argue about 5%.
+static int batteryPercent(int mv) {
+  static const int curve[][2] = {
+    {3300, 0}, {3500, 10}, {3600, 20}, {3700, 35}, {3800, 50},
+    {3900, 65}, {4000, 80}, {4100, 90}, {4200, 100},
+  };
+  if (mv <= curve[0][0]) return 0;
+  for (int i = 1; i < 9; i++) {
+    if (mv <= curve[i][0]) {
+      int v0 = curve[i-1][0], p0 = curve[i-1][1];
+      int v1 = curve[i][0], p1 = curve[i][1];
+      return p0 + (p1 - p0) * (mv - v0) / (v1 - v0);
+    }
+  }
+  return 100;
+}
+
 static void drawHeader(Adafruit_GFX &gfx) {
   gfx.drawRect(16, 12, 768, 72, GxEPD_BLACK);
   // Date at 18pt on the left. The week range used to live on the
@@ -683,6 +729,38 @@ static void drawHeader(Adafruit_GFX &gfx) {
   gfx.getTextBounds(timeBuf, 0, 0, &bx, &by, &bw, &bh);
   gfx.setCursor(768 - bw, 68);
   gfx.print(timeBuf);
+  // Battery gauge left of the Updated block: outline + tip, fill
+  // proportional to charge, percent beside it. On USB the cell
+  // voltage reads charge voltage, so a bolt marks charging
+  // instead of trusting the number. Boards without battery
+  // sense show an empty gauge and "--" so the layout is visible
+  // in preview before the FireBeetle build.
+  {
+    const int gw = 38, gh = 18, gx = 768 - 64 - gw, gy = 39;
+    gfx.drawRect(gx, gy, gw, gh, GxEPD_BLACK);
+    gfx.fillRect(gx + gw, gy + 5, 3, 8, GxEPD_BLACK);
+    char pctBuf[8];
+    if (g_batteryMv > 0) {
+      int pct = batteryPercent(g_batteryMv);
+      int fillW = (gw - 4) * pct / 100;
+      if (fillW > 0) gfx.fillRect(gx + 2, gy + 2, fillW, gh - 4, GxEPD_BLACK);
+      snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
+      if (usbPresentAtBoot) {
+        // Charging bolt, knocked out of the fill in white.
+        int cxb = gx + gw / 2, cyb = gy + gh / 2;
+        gfx.fillTriangle(cxb + 2, cyb - 7, cxb - 4, cyb + 1, cxb, cyb + 1, GxEPD_WHITE);
+        gfx.fillTriangle(cxb - 2, cyb + 7, cxb + 4, cyb - 1, cxb, cyb - 1, GxEPD_WHITE);
+        gfx.drawTriangle(cxb + 2, cyb - 7, cxb - 4, cyb + 1, cxb, cyb + 1, GxEPD_BLACK);
+        gfx.drawTriangle(cxb - 2, cyb + 7, cxb + 4, cyb - 1, cxb, cyb - 1, GxEPD_BLACK);
+      }
+    } else {
+      snprintf(pctBuf, sizeof(pctBuf), "--");
+    }
+    gfx.setFont(&FreeSans9pt7b);
+    gfx.getTextBounds(pctBuf, 0, 0, &bx, &by, &bw, &bh);
+    gfx.setCursor(gx - 6 - bw, gy + 14);
+    gfx.print(pctBuf);
+  }
 }
 
 static void drawCalendar(Adafruit_GFX &gfx, int x, int y, int w, int h) {
@@ -854,21 +932,24 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   gfx.fillRect(cx, cy + 20, w - 36, 3, GxEPD_BLACK);
   cy += 28;
 
-  gfx.setFont(&FreeSansBold12pt7b);
+  // Labels regular weight, values bold: the numbers are what the
+  // eye should land on.
   auto row2 = [&](const char* label, const String &value) {
+    gfx.setFont(&FreeSans12pt7b);
     gfx.setCursor(bx, cy + 16);
     gfx.print(label);
-    int16_t bx, by; uint16_t bw, bh;
-    gfx.getTextBounds(value, 0, 0, &bx, &by, &bw, &bh);
-    gfx.setCursor(x + w - 18 - bw, cy + 16);
+    gfx.setFont(&FreeSansBold12pt7b);
+    int16_t tbx, tby; uint16_t tbw, tbh;
+    gfx.getTextBounds(value, 0, 0, &tbx, &tby, &tbw, &tbh);
+    gfx.setCursor(x + w - 18 - tbw, cy + 16);
     gfx.print(value);
     cy += 24;
   };
-  row2("Total Distance", fmtMiles(stats.totalDistanceM));
-  row2("Total Time", fmtHours(stats.totalMovingSec));
+  row2("Total distance", fmtMiles(stats.totalDistanceM));
+  row2("Total time", fmtHours(stats.totalMovingSec));
   char elevBuf[24]; snprintf(elevBuf, sizeof(elevBuf), "%d ft", (int)toFeet(stats.totalElevationM));
   row2("Elevation", String(elevBuf));
-  row2("YTD Distance", g_ytdDistanceM >= 0 ? fmtMiles(g_ytdDistanceM) : "--");
+  row2("YTD distance", g_ytdDistanceM >= 0 ? fmtMiles(g_ytdDistanceM) : "--");
 
   // Upper line 2px higher, so the space above the letters matches
   // the space below them.
@@ -878,7 +959,7 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   // Baseline +14 (was +16) and the upper line 2px higher: the
   // descenders of "y" and "g" now stop ~4px above the lower line
   // instead of touching it.
-  gfx.setCursor(bx, cy + 14); gfx.print("Cycling");
+  gfx.setCursor(bx, cy + 14); gfx.print("Cycling summary");
   gfx.drawLine(bx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
   cy += 26;
 
@@ -1067,6 +1148,7 @@ static void drawFrame(Adafruit_GFX &gfx, bool ok) {
 }
 
 static void renderAll(bool ok) {
+  sampleBattery();
   if (previewEnabled) drawFrame(previewCanvas, ok);
   if (epaperEnabled) {
     display.firstPage();

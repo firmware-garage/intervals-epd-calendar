@@ -166,9 +166,14 @@
 #if defined(BOARD_ESP32S3_SUPERMINI) || defined(BOARD_EZSBC_PORTAL)
 #define WEB_PREVIEW_MODE WEB_PREVIEW_MODE_FORCE_PREVIEW
 #define USB_SENSE_PIN -1
+#define BATTERY_ADC_PIN -1
 #else
 #define WEB_PREVIEW_MODE WEB_PREVIEW_MODE_AUTO
 #define USB_SENSE_PIN 33
+// FireBeetle 2 ESP32-E: the LiPo voltage is already divided
+// 1M/1M on board and presented on GPIO34 (A2), so the gauge
+// needs no extra wiring — read the pin and double it.
+#define BATTERY_ADC_PIN 34
 #endif
 #define WEB_PREVIEW_AP_SSID "intervals-epd"
 #define USB_SENSE_DIVIDER_TOP_OHMS 1000000L
