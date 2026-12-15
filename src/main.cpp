@@ -723,11 +723,13 @@ static void drawHeader(Adafruit_GFX &gfx) {
            h12, nowLocal.tm_min, nowLocal.tm_hour < 12 ? "AM" : "PM");
   int16_t bx, by; uint16_t bw, bh;
   gfx.setFont(&FreeSans9pt7b);
+  // Baselines 43/63 centre the two-line block in the 12-84
+  // header box (block spans ~34-63, centre ~48).
   gfx.getTextBounds("Updated", 0, 0, &bx, &by, &bw, &bh);
-  gfx.setCursor(768 - bw, 48);
+  gfx.setCursor(768 - bw, 43);
   gfx.print("Updated");
   gfx.getTextBounds(timeBuf, 0, 0, &bx, &by, &bw, &bh);
-  gfx.setCursor(768 - bw, 68);
+  gfx.setCursor(768 - bw, 63);
   gfx.print(timeBuf);
   // Battery gauge left of the Updated block: outline + tip, fill
   // proportional to charge, percent beside it. On USB the cell
@@ -736,7 +738,7 @@ static void drawHeader(Adafruit_GFX &gfx) {
   // sense show an empty gauge and "--" so the layout is visible
   // in preview before the FireBeetle build.
   {
-    const int gw = 38, gh = 18, gx = 768 - 64 - gw, gy = 39;
+    const int gw = 38, gh = 18, gx = 768 - 88 - gw, gy = 39;
     gfx.drawRect(gx, gy, gw, gh, GxEPD_BLACK);
     gfx.fillRect(gx + gw, gy + 5, 3, 8, GxEPD_BLACK);
     char pctBuf[8];
