@@ -13,9 +13,9 @@ for VS Code + PlatformIO. The Cloudflare Worker relay is
 - Donut chart of **time by sport** for that week (moving time, not distance) — Swim / Ride / Run / Other. Slices with no time that week are hidden, so a ride-only week shows a single ring.
 - Calendar activity dots and YTD distance still include the current day; only the weekly stats are last week.
 
-![Sample layout](docs/sample-layout.webp)
+<img src="images/screenshot.jpg" alt="App screenshot" width="600">
 
-Sample week in the image: Cycling 6h 15m / 118.4 mi (64%), Running 2h 20m / 15.2 mi (24%), Swimming 1h 10m / 2.1 mi (12%). Total 9h 45m / 135.7 mi, max power 864 W, 3.9 h in Zone 2.
+Sample week in the image: Cycling 6h 33m / 91.5 mi (87%), Running 1h 20m / 8.0 mi (13%). Total 7h 33m / 99.5 mi, Max power 749 W, 1.6 h in Zone 2, Avg power 147 w, Longest ride 40.3 mi.
 
 ## Hardware
 
