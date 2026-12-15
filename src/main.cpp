@@ -216,6 +216,7 @@ static bool refreshRequested = false;
 // 30 s in loop() while preview stays awake.
 static time_t lastAutoRefreshEpoch = 0;
 static unsigned long lastPreviewCheckMs = 0;
+static unsigned long lastWifiCheckMs = 0;
 
 static bool readSettingsNamespace(const char* ns) {
   Preferences prefs;
@@ -294,6 +295,8 @@ static String fmtMiles(double metres, int decimals = 1) {
   return String(buf);
 }
 
+static void startMdns();
+
 static bool connectWiFi() {
   Serial.print("WiFi: connecting to ");
   Serial.println(g_wifiSsid);
@@ -310,6 +313,11 @@ static bool connectWiFi() {
   }
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(g_mdnsName.c_str());
+  // Preview is USB-powered and always-on: no modem sleep. A
+  // dozing station is how the preview used to vanish after an
+  // idle hour, IP and all, until a power cycle. Battery mode
+  // keeps the default; it deep-sleeps between refreshes anyway.
+  if (previewEnabled) WiFi.setSleep(false);
   WiFi.begin(g_wifiSsid.c_str(), g_wifiPass.c_str());
   unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_TIMEOUT_MS) {
@@ -324,19 +332,25 @@ static bool connectWiFi() {
   }
   Serial.print("WiFi: connected, IP ");
   Serial.println(WiFi.localIP());
-  // mDNS, so the preview is reachable by name on the home
-  // network: http://<name>.local/ (e.g. intervals-epd-a1b2.local).
-  // Windows usually resolves .local in Chrome; if it does not,
-  // use the DHCP IP printed above.
+  startMdns();
+  return true;
+}
+
+// mDNS, so the preview is reachable by name on the home network:
+// http://<name>.local/ (e.g. intervals-epd-a1b2.local). Windows
+// usually resolves .local in Chrome; if it does not, use the
+// DHCP IP. Restarted after every reconnect, since the responder
+// does not survive losing the association.
+static void startMdns() {
+  MDNS.end();
   if (MDNS.begin(g_mdnsName.c_str())) {
     MDNS.addService("http", "tcp", 80);
     Serial.print("mDNS: http://");
     Serial.print(g_mdnsName);
     Serial.println(".local/");
   } else {
-    Serial.println("mDNS: failed to start — use the DHCP IP above");
+    Serial.println("mDNS: failed to start — use the DHCP IP");
   }
-  return true;
 }
 
 static bool syncTime() {
@@ -808,28 +822,41 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   // the space left. No footer notes — they crowded the panel.
   gfx.drawRect(x, y, w, h, GxEPD_BLACK);
   int cx = x + 18;
+  // Everything below the header is indented, so the whole panel
+  // reads as one block belonging to last week. Right-hand numbers
+  // stay flush to the same right edge.
+  int bx = cx + 8;
   int cy = y + 14;
 
-  // The previous Mon-Sun range heads this panel:
-  // "Mon Nov 30 - Sun Dec 6, 2026". The left calendar remains
+  // "Last week" heads this panel, with the previous Mon-Sun range
+  // right-aligned beside it. The left calendar remains
   // Sunday-Saturday; only these stats use the completed Mon-Sun week.
   struct tm mon = previousWeekStartTm();
   struct tm sun = previousWeekEndTm();
   static const char* MONTH_ABBR[] = {"Jan","Feb","Mar","Apr","May","Jun",
                                      "Jul","Aug","Sep","Oct","Nov","Dec"};
   char weekBuf[64];
-  snprintf(weekBuf, sizeof(weekBuf), "Mon %s %d - Sun %s %d, %d",
+  snprintf(weekBuf, sizeof(weekBuf), "Mon %s %d - Sun %s %d",
            MONTH_ABBR[mon.tm_mon], mon.tm_mday,
-           MONTH_ABBR[sun.tm_mon], sun.tm_mday,
-           sun.tm_year + 1900);
+           MONTH_ABBR[sun.tm_mon], sun.tm_mday);
   gfx.setFont(&FreeSansBold12pt7b);
-  gfx.setCursor(cx, cy + 16); gfx.print(weekBuf);
-  gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
+  gfx.setCursor(cx, cy + 16); gfx.print("Last week");
+  gfx.setFont(&FreeSansBold9pt7b);
+  {
+    int16_t tbx, tby; uint16_t tbw, tbh;
+    gfx.getTextBounds(weekBuf, 0, 0, &tbx, &tby, &tbw, &tbh);
+    gfx.setCursor(x + w - 18 - tbw, cy + 16);
+    gfx.print(weekBuf);
+  }
+  // Heavy rule under the header, against the 1px section rules
+  // below: label, indent, and rule weight together say this panel
+  // is last week, not the current one.
+  gfx.fillRect(cx, cy + 20, w - 36, 3, GxEPD_BLACK);
   cy += 28;
 
   gfx.setFont(&FreeSansBold12pt7b);
   auto row2 = [&](const char* label, const String &value) {
-    gfx.setCursor(cx, cy + 16);
+    gfx.setCursor(bx, cy + 16);
     gfx.print(label);
     int16_t bx, by; uint16_t bw, bh;
     gfx.getTextBounds(value, 0, 0, &bx, &by, &bw, &bh);
@@ -845,14 +872,14 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
 
   // Upper line 2px higher, so the space above the letters matches
   // the space below them.
-  gfx.drawLine(cx, cy - 2, x + w - 18, cy - 2, GxEPD_BLACK);
+  gfx.drawLine(bx, cy - 2, x + w - 18, cy - 2, GxEPD_BLACK);
   cy += 6;
   gfx.setFont(&FreeSansBold12pt7b);
   // Baseline +14 (was +16) and the upper line 2px higher: the
   // descenders of "y" and "g" now stop ~4px above the lower line
   // instead of touching it.
-  gfx.setCursor(cx, cy + 14); gfx.print("Cycling");
-  gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
+  gfx.setCursor(bx, cy + 14); gfx.print("Cycling");
+  gfx.drawLine(bx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
   cy += 26;
 
   // 2x2 grid, label stacked above value in each half-width cell:
@@ -873,25 +900,25 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     gfx.setCursor(cellX, cy + 40);
     gfx.print(value);
   };
-  cycleCell(cx, "Max Power",
+  cycleCell(bx, "Max Power",
             stats.hasPower || stats.maxWatts > 0 ? String(stats.maxWatts) + " W" : "--");
-  cycleCell(cx + halfW, "Zone 2 Time",
+  cycleCell(bx + halfW, "Zone 2 Time",
             stats.hasZ2 ? fmtHours1dp(stats.z2Sec) : "--");
   cy += 46;
-  cycleCell(cx, "Avg Power",
+  cycleCell(bx, "Avg Power",
             stats.rideAvgWattsSec > 0
               ? String((int)(stats.rideAvgWattsSum / stats.rideAvgWattsSec)) + " W" : "--");
-  cycleCell(cx + halfW, "Longest Ride",
+  cycleCell(bx + halfW, "Longest Ride",
             stats.longestRideM > 0 ? fmtMiles(stats.longestRideM) : "--");
   cy += 46;
 
   // Upper line 2px higher, same as Cycling.
-  gfx.drawLine(cx, cy - 2, x + w - 18, cy - 2, GxEPD_BLACK);
+  gfx.drawLine(bx, cy - 2, x + w - 18, cy - 2, GxEPD_BLACK);
   cy += 6;
   gfx.setFont(&FreeSansBold12pt7b);
   // Same as Cycling: word up so the "y" in "by" clears the line.
-  gfx.setCursor(cx, cy + 14); gfx.print("Time by sport");
-  gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
+  gfx.setCursor(bx, cy + 14); gfx.print("Time by sport");
+  gfx.drawLine(bx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
   cy += 26;
 
   // Donut chart, by moving time. Slices with 0 are skipped, so a
@@ -905,7 +932,7 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   if (pr > 48) pr = 48;
   if (pr < 28) pr = 28;
   int prIn = pr * 55 / 100;
-  int px = cx + pr + 6, py = pieTop + pr + 4;
+  int px = bx + pr + 6, py = pieTop + pr + 4;
   if (total > 0) {
     double a = -M_PI / 2;  // start at top
     struct Slice { long sec; int pattern; };
@@ -1590,6 +1617,24 @@ void loop() {
     // instead of only on manual /refresh. Checked every 30 s: if
     // the latest scheduled refresh (midnight or the second hour)
     // is newer than the last auto refresh, fetch and redraw.
+    // Wi-Fi watchdog: preview connects once at boot, so without
+    // this a dropped association (router idle timeout, reboot,
+    // DHCP churn) leaves the page unreachable until a power
+    // cycle. Check every 30 s and reconnect + restart mDNS.
+    if (!setupMode && millis() - lastWifiCheckMs >= 30000) {
+      lastWifiCheckMs = millis();
+      if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("WiFi: association lost — reconnecting");
+        WiFi.disconnect();
+        if (connectWiFi()) {
+          Serial.print("WiFi: reconnected, preview at http://");
+          Serial.print(WiFi.localIP());
+          Serial.println("/");
+        } else {
+          Serial.println("WiFi: reconnect failed — will retry in 30 s");
+        }
+      }
+    }
     if (!setupMode && millis() - lastPreviewCheckMs >= 30000) {
       lastPreviewCheckMs = millis();
       time_t now = time(nullptr);

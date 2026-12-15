@@ -15,7 +15,7 @@ for VS Code + PlatformIO. The Cloudflare Worker relay is
 
 <img src="images/screenshot.jpg" alt="App screenshot" width="600">
 
-Sample week in the image: Cycling 6h 33m / 91.5 mi (87%), Running 1h 20m / 8.0 mi (13%). Total 7h 33m / 99.5 mi, Max power 749 W, 1.6 h in Zone 2, Avg power 147 w, Longest ride 40.3 mi.
+Sample week in the image: Cycling 6h 33m / 91.5 mi (87%), Running 1h 00m / 8.0 mi (13%). Total 7h 33m / 99.5 mi, Max power 749 W, 1.6 h in Zone 2, Avg power 147 w, Longest ride 40.3 mi.
 
 ## Hardware
 
