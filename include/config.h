@@ -1,5 +1,5 @@
 #pragma once
-// garmin-epd (legacy name) — shared config, no secrets in this file.
+// intervals-epd — shared config, no secrets in this file.
 // Settings (Wi-Fi, Worker URL + relay token, timezone, second
 // refresh hour) live in Preferences (NVS) and are entered on the web
 // setup page at http://192.168.4.1/setup. There is no secrets.h
@@ -116,29 +116,70 @@
 // on the setup page and stored in Preferences.
 
 // ---------- Web preview (no e-paper needed) ----------
-// With WEB_PREVIEW_ENABLED set to 1, the ESP32 serves the exact
-// 800x480 display image on your home Wi-Fi, in station mode only,
-// at http://<mdns-name>.local/ (mDNS name is garmin-epd-<chip-id>,
-// printed on Serial at boot) or at its DHCP IP (see src/main.cpp).
-// The same drawing code renders to the e-paper and to a web canvas, so
-// the page shows pixel-for-pixel what the panel would show, at native
-// size. Preview mode stays awake to serve the page — use USB power,
-// not the 3x AA pack. Set to 0 for normal battery-powered daily mode.
-// The open Wi-Fi access point named WEB_PREVIEW_AP_SSID at
-// 192.168.4.1 is started ONLY in setup mode (no credentials stored
-// yet), because the device cannot join home Wi-Fi until you give it
-// the SSID/password. After setup there is no AP.
-// WEB_PREVIEW_DRAW_EPAPER: in preview mode, also draw to the panel.
-// Leave 0 while you have no panel attached — e-paper init can stall
-// waiting on the BUSY pin with nothing connected. Set to 1 once the
-// panel is wired and you want both the panel and the web page.
-#define WEB_PREVIEW_ENABLED 1
-#define WEB_PREVIEW_AP_SSID "garmin-epd"
+// The ESP32 serves the exact 800x480 display image on your home
+// Wi-Fi, in station mode only, at http://<mdns-name>.local/ (mDNS
+// name is intervals-epd-<chip-id>, printed on Serial at boot) or at
+// its DHCP IP (see src/main.cpp). The same drawing code renders
+// to the e-paper and to a web canvas, so the page shows
+// pixel-for-pixel what the panel would show, at native size.
+//
+// WEB_PREVIEW_MODE decides when preview (always-awake) runs:
+//   AUTO          FireBeetle daily build. Sense the VCC rail by
+//                 ADC at boot/wake: USB present (~4.7 V on VCC)
+//                 stays awake with preview; LiPo only (<=4.2 V)
+//                 fetches, draws, and deep-sleeps. While preview
+//                 is up, unplugging USB is polled and drops the
+//                 device back to deep sleep until the next
+//                 scheduled refresh. Plugging USB in while
+//                 asleep does NOT wake it (routine charging);
+//                 press reset, or wait for a scheduled refresh,
+//                 to enter preview.
+//   FORCE_PREVIEW Bench boards (Supermini / Portal test): always
+//                 awake with preview, as before.
+//   FORCE_BATTERY Never preview (setup mode excepted): fetch,
+//                 draw, deep-sleep even on USB.
+// Setup mode (no credentials stored) always previews, so the
+// setup page is reachable. The open access point named
+// WEB_PREVIEW_AP_SSID at 192.168.4.1 exists ONLY in setup mode.
+//
+// USB sense wiring (FireBeetle + LiPo, Allard case): true USB
+// VBUS is not broken out, and the TP4056 charger gives the ESP32
+// no USB-present signal, so sense the VCC header pin instead:
+//   VCC -[1M]-+-[1M]- GND, GPIO33 at the midpoint (+),
+//             with 100 nF from GPIO33 to GND
+// VCC is ~4.7 V on USB and tracks the cell (<=4.2 V) on LiPo,
+// so the thresholds below separate the two with margin. Divider
+// drain is ~2 uA from the cell. If the divider is not fitted,
+// GPIO33 sits at 0 V and AUTO behaves as battery mode — use
+// FORCE_PREVIEW for bench work without it. Calibrate the
+// thresholds against Serial's boot print ("USB sense: VCC ~x mV")
+// if your board/USB supply reads differently.
+//
+// WEB_PREVIEW_DRAW_EPAPER: in preview mode, also draw to the
+// panel. Leave 0 while no panel is attached — e-paper init can
+// stall waiting on BUSY with nothing connected. Set to 1 for
+// the finished calendar so scheduled refreshes while charging
+// redraw the glass as well as the web page.
+#define WEB_PREVIEW_MODE_AUTO 0
+#define WEB_PREVIEW_MODE_FORCE_PREVIEW 1
+#define WEB_PREVIEW_MODE_FORCE_BATTERY 2
+#if defined(BOARD_ESP32S3_SUPERMINI) || defined(BOARD_EZSBC_PORTAL)
+#define WEB_PREVIEW_MODE WEB_PREVIEW_MODE_FORCE_PREVIEW
+#define USB_SENSE_PIN -1
+#else
+#define WEB_PREVIEW_MODE WEB_PREVIEW_MODE_AUTO
+#define USB_SENSE_PIN 33
+#endif
+#define WEB_PREVIEW_AP_SSID "intervals-epd"
+#define USB_SENSE_DIVIDER_TOP_OHMS 1000000L
+#define USB_SENSE_DIVIDER_BOTTOM_OHMS 1000000L
+// Thresholds are VCC-referred millivolts (after divider maths),
+// with hysteresis: enter preview above ENTER, leave below EXIT.
+#define USB_SENSE_ENTER_MV 4500
+#define USB_SENSE_EXIT_MV 4350
+#define USB_SENSE_POLL_MS 1000
+#define USB_SENSE_EXIT_SAMPLES 5  // consecutive low polls to sleep
 #ifdef BOARD_EZSBC_PORTAL
-// Test build (Portal hardware, frame validation): draw to the panel
-// in preview mode, so the frame test shows the image on real glass
-// while the web page stays up over USB. For battery-mode testing
-// on this board, set WEB_PREVIEW_ENABLED to 0 instead.
 #define WEB_PREVIEW_DRAW_EPAPER 1
 #else
 #define WEB_PREVIEW_DRAW_EPAPER 0

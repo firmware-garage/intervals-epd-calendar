@@ -1,4 +1,4 @@
-name = "garmin-epd-relay"
+name = "intervals-epd-relay"
 main = "src/index.js"
 compatibility_date = "2026-12-04"
 

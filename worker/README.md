@@ -10,49 +10,53 @@ page. The key stays here as a Worker secret. The ESP32 only knows
 the Worker URL and a relay token that can read this display's
 normalized activity data and nothing else.
 
-## Existing deployment: `garmin-proxy`
+## Deployment: `intervals-epd-relay`
 
-The deployed Worker for this project is named **`garmin-proxy`**
-(`garmin-proxy.<CLOUDFLARE_USER_NAME>.workers.dev`). The name is legacy; the
-backend is now Intervals.icu.
+The Worker for this project is named **`intervals-epd-relay`**
+(`intervals-epd-relay.<your-subdomain>.workers.dev`), matching
+`name` in `wrangler.toml`. A Worker cannot simply be renamed in
+place in the dashboard: to move from an older Worker, create
+this one, set fresh secrets, point the ESP32 setup page at the
+new URL/token, verify, then delete the old Worker.
 
-Do **not** redeploy this folder with `npx wrangler deploy` unless
-you first change `wrangler.toml` to name `garmin-proxy` — as
-checked in, it names `garmin-epd-relay`, so wrangler would create
-or update the wrong Worker.
-
-To update the existing Worker:
+Dashboard route:
 
 1. In Intervals.icu, open **Settings** and copy the personal API
    key from the developer/API section. Treat it like a password;
    do not paste it into chat, the ESP32 setup page, or this repo.
-2. In Cloudflare, open **Workers & Pages → `garmin-proxy` →
-   Settings → Variables and Secrets**.
-3. Add a secret named **`INTERVALS_API_KEY`** with that key.
-   Leave the existing **`RELAY_TOKEN`** secret in place unless you
-   are deliberately rotating it in both the Worker and the ESP32
-   setup page at the same time.
-4. Open **Workers & Pages → `garmin-proxy` → Edit code**, replace
-   the code with `worker/src/index.js`, and deploy.
-5. Flash the updated ESP32 firmware. The saved Worker URL and
-   relay token on the device do not need to change.
+2. In Cloudflare, **Workers & Pages → Create → Worker**, name it
+   **`intervals-epd-relay`**, and deploy the placeholder.
+3. Open **Settings → Variables and Secrets** and add two secrets:
+   **`INTERVALS_API_KEY`** (the Intervals.icu key) and
+   **`RELAY_TOKEN`** (a fresh long random token, e.g.
+   `openssl rand -hex 24`).
+4. Open **Edit code**, replace the code with
+   `worker/src/index.js`, and deploy.
+5. Flash the ESP32 firmware and, on its setup page, set the
+   Worker URL to
+   `https://intervals-epd-relay.<your-subdomain>.workers.dev/activities`
+   and the relay token to the same `RELAY_TOKEN` value.
+6. Verify with the curl tests below and on the panel/preview.
+   Only then delete any older Worker for this project.
 
-The old `GARMIN_API_KEY` secret can be deleted from the Worker
-after the Intervals.icu version is verified. Nothing reads it any
-more.
+Wrangler route: `wrangler.toml` already names
+`intervals-epd-relay`, so `npx wrangler deploy` from `worker/`
+targets the right Worker. Set secrets with
+`npx wrangler secret put INTERVALS_API_KEY` and
+`npx wrangler secret put RELAY_TOKEN`.
 
 ## Test it
 
-Replace the token with the relay token already saved on the ESP32:
+Replace the token with the relay token saved on the ESP32:
 
 ```bash
-curl https://garmin-proxy.<CLOUDFLARE_USER_NAME>.workers.dev/health
+curl https://intervals-epd-relay.<your-subdomain>.workers.dev/health
 
 curl -H "X-Relay-Token: <your-relay-token>" \
-  "https://garmin-proxy.<CLOUDFLARE_USER_NAME>.workers.dev/activities?startDate=2026-11-30&endDate=2026-12-12&statsStartDate=2026-11-30&statsEndDate=2026-12-06"
+  "https://intervals-epd-relay.<your-subdomain>.workers.dev/activities?startDate=2026-11-30&endDate=2026-12-12&statsStartDate=2026-11-30&statsEndDate=2026-12-06"
 
 curl -H "X-Relay-Token: <your-relay-token>" \
-  "https://garmin-proxy.<CLOUDFLARE_USER_NAME>.workers.dev/ytd?year=2026&endDate=2026-12-12"
+  "https://intervals-epd-relay.<your-subdomain>.workers.dev/ytd?year=2026&endDate=2026-12-12"
 ```
 
 `/health` returns `{"ok":true}`. `/activities` returns a normalized
@@ -82,7 +86,7 @@ JSON array (empty `[]` is valid). `/ytd` returns
 ## Rotating secrets
 
 - **Intervals.icu key:** generate a replacement in Intervals.icu
-  Settings, update `INTERVALS_API_KEY` on `garmin-proxy`, deploy,
+  Settings, update `INTERVALS_API_KEY` on `intervals-epd-relay`, deploy,
   verify, then revoke the old key if Intervals.icu offers that
   option. No ESP32 change.
 - **Relay token:** change `RELAY_TOKEN` on the Worker and the

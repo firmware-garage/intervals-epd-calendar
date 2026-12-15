@@ -1,5 +1,5 @@
 /*
- * garmin-epd (legacy project/device name; data source is Intervals.icu)
+ * intervals-epd — Intervals.icu e-paper calendar
  *
  * FireBeetle 2 ESP32-E + 7.5" e-paper (800x480, B/W) + DESPI-C02
  * Shows the previous completed Monday-Sunday week's Intervals.icu
@@ -11,7 +11,8 @@
  * late syncs or edits to that completed week. The calendar dots
  * and YTD distance still include the current day.
  *
- * Power: 3x AA (4.5 V) -> VIN (see README.md "Power").
+ * Power: LiPo on the FireBeetle JST socket, charged over USB-C
+ * (Allard case; see README.md "Power").
  *
  * Layout (800x480, landscape) — matches docs/sample-layout.webp:
  *   Top bar    : Tuesday, December 1, 2026
@@ -36,21 +37,26 @@
  *   not the modelled icu_pm_p_max field.
  *
  * Web preview (no e-paper needed):
- *   With WEB_PREVIEW_ENABLED in include/config.h (default on), the ESP32
- *   serves the exact same 800x480 image as a 1-bit BMP on your home
+ *   WEB_PREVIEW_MODE in include/config.h decides when preview runs.
+ *   The FireBeetle build defaults to AUTO: an ADC divider on the VCC
+ *   rail senses USB at boot/wake (see config.h) — USB present stays
+ *   awake with preview, LiPo only deep-sleeps between refreshes,
+ *   and unplugging USB while previewing drops back to deep sleep.
+ *   Plugging USB in while asleep does not wake it (routine
+ *   charging); reset, or a scheduled refresh, enters preview.
+ *   In preview the ESP32 serves the exact same 800x480 image as a
+ *   1-bit BMP on your home
  *   Wi-Fi, in station mode only — no access point, except in setup
  *   mode (see below). Reach it at http://<mdns-name>.local/ (the
- *   mDNS name is printed on Serial at boot, e.g. garmin-epd-a1b2,
+ *   mDNS name is printed on Serial at boot, e.g. intervals-epd-a1b2,
  *   unique per device from its chip ID) or at its DHCP IP, also
  *   printed on Serial. The page shows it at native size, 1:1 pixels.
  *   The drawing code below is shared: drawFrame() draws once to the
  *   e-paper and once to an in-memory GFXcanvas1, so the web image is
- *   pixel-for-pixel what the panel would show. Preview mode stays awake
- *   (no deep sleep) so the page keeps serving — use USB power, not the
- *   3x AA pack, while previewing. Set WEB_PREVIEW_ENABLED to 0 for the
- *   normal battery-powered daily mode.
+ *   pixel-for-pixel what the panel would show. Preview mode stays
+ *   awake (no deep sleep) so the page keeps serving.
  *   Setup mode (no credentials stored yet) is the one exception: the
- *   device starts an open Wi-Fi access point "garmin-epd" at
+ *   device starts an open Wi-Fi access point "intervals-epd" at
  *   192.168.4.1 and serves the setup page there, because it cannot
  *   join your home Wi-Fi until you give it the SSID/password.
  *   STA-only after setup is deliberate: station mode uses only
@@ -113,6 +119,9 @@ static WebServer webServer(80);
 static bool previewEnabled = false;
 static bool epaperEnabled = false;
 static bool previewOk = false;
+static bool usbPresentAtBoot = false;
+static unsigned long lastUsbSenseCheckMs = 0;
+static int usbLowSamples = 0;
 
 // ---------------------------------------------------------------- types
 struct WeekStats {
@@ -166,8 +175,9 @@ static struct tm nowLocal;
 // ---------------------------------------------------------------- settings
 // Wi-Fi, Worker URL + relay token, timezone and the second refresh
 // hour are NOT hard-coded and NOT in a secrets.h file. They live in
-// Preferences (NVS, namespace "garmin-epd", a legacy name kept so
-// existing settings survive) and are entered on the web setup page
+// Preferences (NVS, namespace "intervals-epd") and are entered on
+// the web setup page. Settings saved by pre-rename firmware under
+// the old namespace are migrated on first boot (see loadSettings).
 // at http://192.168.4.1/setup — the same pattern as the Portal
 // e-ink calendar (plug in USB, the AP comes up, open the page).
 // The Wi-Fi password and relay token are never printed to Serial
@@ -183,15 +193,15 @@ static String g_relayToken = "";
 static String g_tzStr = DEFAULT_TIMEZONE_STR;
 static int g_secondRefreshHour = DEFAULT_SECOND_REFRESH_HOUR;
 static bool setupMode = false;  // true when no credentials are stored
-// mDNS name, unique per device: "garmin-epd-" + low 16 bits of the
-// chip ID in hex, e.g. garmin-epd-a1b2. Two devices on the same
+// mDNS name, unique per device: "intervals-epd-" + low 16 bits of the
+// chip ID in hex, e.g. intervals-epd-a1b2. Two devices on the same
 // home Wi-Fi must not share an mDNS name, or neither resolves
 // reliably. Also used as the DHCP hostname.
 static String g_mdnsName = "";
 static String previewBaseUrl() {
   if (setupMode) return "http://192.168.4.1";
   if (g_mdnsName.length() > 0) return "http://" + g_mdnsName + ".local";
-  return "http://garmin-epd.local";
+  return "http://intervals-epd.local";
 }
 static bool rebootPending = false;
 static unsigned long rebootAt = 0;
@@ -207,19 +217,39 @@ static bool refreshRequested = false;
 static time_t lastAutoRefreshEpoch = 0;
 static unsigned long lastPreviewCheckMs = 0;
 
-static void loadSettings() {
+static bool readSettingsNamespace(const char* ns) {
   Preferences prefs;
-  if (!prefs.begin("garmin-epd", true)) return;  // read-only
+  if (!prefs.begin(ns, true)) return false;  // read-only
   g_wifiSsid = prefs.getString("wifi_ssid", "");
   g_wifiPass = prefs.getString("wifi_pass", "");
   g_workerUrl = prefs.getString("worker_url", "");
   g_relayToken = prefs.getString("relay_token", "");
-  // Old firmware stored source API keys here; they are no longer
-  // used — the Intervals.icu key lives on the Worker now. Any old
-  // stored value is ignored and cleared on the next setup save.
   g_tzStr = prefs.getString("tz", DEFAULT_TIMEZONE_STR);
   g_secondRefreshHour = prefs.getUChar("refresh2_hr", DEFAULT_SECOND_REFRESH_HOUR);
   prefs.end();
+  return g_wifiSsid.length() > 0;
+}
+
+static void loadSettings() {
+  if (!readSettingsNamespace("intervals-epd")) {
+    // Pre-rename firmware saved settings under the old project
+    // namespace. Migrate them once so Wi-Fi survives the rename;
+    // the Worker URL/token still need updating on the setup page
+    // to point at intervals-epd-relay. This is the one place the
+    // old name remains, deliberately.
+    if (readSettingsNamespace("garmin-epd")) {
+      Preferences prefs;
+      prefs.begin("intervals-epd", false);
+      prefs.putString("wifi_ssid", g_wifiSsid);
+      prefs.putString("wifi_pass", g_wifiPass);
+      prefs.putString("worker_url", g_workerUrl);
+      prefs.putString("relay_token", g_relayToken);
+      prefs.putString("tz", g_tzStr);
+      prefs.putUChar("refresh2_hr", (uint8_t)g_secondRefreshHour);
+      prefs.end();
+      Serial.println("Settings migrated to intervals-epd namespace");
+    }
+  }
   if (g_secondRefreshHour < 0 || g_secondRefreshHour > 23) g_secondRefreshHour = DEFAULT_SECOND_REFRESH_HOUR;
 }
 
@@ -274,7 +304,7 @@ static bool connectWiFi() {
   // router for DNS and gateway.
   if (g_mdnsName.length() == 0) {
     char buf[24];
-    snprintf(buf, sizeof(buf), "garmin-epd-%04x",
+    snprintf(buf, sizeof(buf), "intervals-epd-%04x",
              (unsigned)(ESP.getEfuseMac() & 0xffff));
     g_mdnsName = String(buf);
   }
@@ -295,7 +325,7 @@ static bool connectWiFi() {
   Serial.print("WiFi: connected, IP ");
   Serial.println(WiFi.localIP());
   // mDNS, so the preview is reachable by name on the home
-  // network: http://<name>.local/ (e.g. garmin-epd-a1b2.local).
+  // network: http://<name>.local/ (e.g. intervals-epd-a1b2.local).
   // Windows usually resolves .local in Chrome; if it does not,
   // use the DHCP IP printed above.
   if (MDNS.begin(g_mdnsName.c_str())) {
@@ -1045,10 +1075,9 @@ static void handleRoot() {
     "<a href=\"/refresh\">Refresh from Intervals.icu</a> &nbsp;|&nbsp; "
     "<a href=\"/display.bmp\">Direct BMP</a> &nbsp;|&nbsp; "
     "<a href=\"/setup\">Setup</a></p>"
-    "<p>Preview mode: the ESP32 stays awake to serve this page. "
-    "Use USB power, not the 3x AA pack. "
-    "Set WEB_PREVIEW_ENABLED to 0 in include/config.h for normal "
-    "battery-powered daily operation. "
+    "<p>Preview mode: the ESP32 stays awake to serve this page "
+    "while USB is plugged in. Unplug USB and it goes back to "
+    "twice-daily updates with deep sleep between them. "
     "Station mode only (no access point after setup) — this page is at " +
     previewBaseUrl() + "/ and at http://" +
     WiFi.localIP().toString() + "/</p>";
@@ -1167,7 +1196,7 @@ static void handleSetup() {
     "<label>Cloudflare Worker URL</label>"
     "<input type=\"text\" name=\"worker_url\" value=\"" + htmlEscape(g_workerUrl) + "\" required>"
     "<p>Full /activities URL from the deployed Worker, e.g. "
-    "https://garmin-proxy.&lt;your-subdomain&gt;.workers.dev/activities "
+    "https://intervals-epd-relay.&lt;your-subdomain&gt;.workers.dev/activities "
     "— see worker/README.md. The Worker holds the Intervals.icu "
     "personal API key as a secret and hands this device only the "
     "activity data it needs.</p>"
@@ -1225,16 +1254,19 @@ static void handleSave() {
   }
 
   Preferences prefs;
-  prefs.begin("garmin-epd", false);
+  prefs.begin("intervals-epd", false);
   prefs.putString("wifi_ssid", newSsid);
   prefs.putString("wifi_pass", newPass);
   prefs.putString("worker_url", newWorkerUrl);
   prefs.putString("relay_token", newRelayToken);
-  prefs.remove("garmin_key");  // legacy source keys are not stored on-device
-  prefs.remove("intervals_key");
+  prefs.remove("intervals_key");  // source keys are not stored on-device
   prefs.putString("tz", newTz);
   prefs.putUChar("refresh2_hr", (uint8_t)hour);
   prefs.end();
+  {  // drop any pre-rename settings now the new namespace is saved
+    Preferences legacy;
+    if (legacy.begin("garmin-epd", false)) { legacy.clear(); legacy.end(); }
+  }
   g_wifiSsid = newSsid; g_wifiPass = newPass;
   g_workerUrl = newWorkerUrl; g_relayToken = newRelayToken;
   g_tzStr = newTz; g_secondRefreshHour = hour;
@@ -1246,7 +1278,7 @@ static void handleSave() {
   // per device from its chip ID, so it can be computed here
   // even before the first station connection.
   char mdnsBuf[24];
-  snprintf(mdnsBuf, sizeof(mdnsBuf), "garmin-epd-%04x",
+  snprintf(mdnsBuf, sizeof(mdnsBuf), "intervals-epd-%04x",
            (unsigned)(ESP.getEfuseMac() & 0xffff));
   String afterUrl = String("http://") + mdnsBuf + ".local";
   webServer.send(200, "text/html",
@@ -1266,16 +1298,18 @@ static void handleSave() {
 // POST /clear — forget all saved settings and reboot into setup mode.
 static void handleClear() {
   Preferences prefs;
-  prefs.begin("garmin-epd", false);
+  prefs.begin("intervals-epd", false);
   prefs.clear();
   prefs.end();
+  Preferences legacy;
+  if (legacy.begin("garmin-epd", false)) { legacy.clear(); legacy.end(); }
   Serial.println("Setup: saved settings cleared.");
   webServer.send(200, "text/html",
     "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
     "<meta http-equiv=\"refresh\" content=\"4; url=/setup\">"
     "<title>Cleared</title></head><body>"
     "<p>Saved settings forgotten. Rebooting into setup — join the "
-    "garmin-epd network and open "
+    "intervals-epd network and open "
     "<a href=\"/setup\">http://192.168.4.1/setup</a>.</p>"
     "</body></html>");
   rebootPending = true;
@@ -1347,7 +1381,10 @@ static time_t latestScheduledRefresh(time_t now) {
 // sleeps until midnight. If the second hour is 0 (midnight), both
 // times coincide and the device refreshes once a day, at midnight.
 static void sleepUntilNextRefresh() {
-  time_t now = mktime(&nowLocal);
+  // Preview can stay awake for days, so nowLocal may be stale.
+  time_t now = time(nullptr);
+  if (now > 1700000000L) localtime_r(&now, &nowLocal);
+  else now = mktime(&nowLocal);
   struct tm mid = nowLocal; mid.tm_hour = 0; mid.tm_min = 0; mid.tm_sec = 0;
   mid.tm_isdst = -1;
   time_t midT = mktime(&mid);
@@ -1381,6 +1418,55 @@ static void sleepOnError() {
   esp_deep_sleep_start();
 }
 
+// ---------------------------------------------------------------- USB sense
+// AUTO preview mode (FireBeetle): an ADC divider on the VCC rail
+// separates USB (~4.7 V on VCC) from LiPo (<=4.2 V). See config.h
+// for wiring and thresholds. Returns VCC-referred millivolts, or
+// -1 when this board has no sense pin.
+static int readUsbSenseVccMv() {
+#if USB_SENSE_PIN >= 0
+  analogReadResolution(12);
+  analogSetPinAttenuation(USB_SENSE_PIN, ADC_11db);
+  // Median of 9: Wi-Fi TX bursts and charger ripple make single
+  // ADC reads jumpy; the divider's 100 nF cap does the rest.
+  int samples[9];
+  for (int i = 0; i < 9; i++) {
+    samples[i] = analogReadMilliVolts(USB_SENSE_PIN);
+    delay(2);
+  }
+  for (int i = 0; i < 9; i++)
+    for (int j = i + 1; j < 9; j++)
+      if (samples[j] < samples[i]) {
+        int t = samples[i]; samples[i] = samples[j]; samples[j] = t;
+      }
+  long pinMv = samples[4];
+  long total = USB_SENSE_DIVIDER_TOP_OHMS + USB_SENSE_DIVIDER_BOTTOM_OHMS;
+  return (int)(pinMv * total / USB_SENSE_DIVIDER_BOTTOM_OHMS);
+#else
+  return -1;
+#endif
+}
+
+static bool usbPresentAtBootCheck() {
+  int mv = readUsbSenseVccMv();
+  if (mv < 0) return false;
+  Serial.printf("USB sense: VCC ~%d mV (%s)\n", mv,
+                mv >= USB_SENSE_ENTER_MV ? "USB present" : "LiPo only");
+  return mv >= USB_SENSE_ENTER_MV;
+}
+
+// USB was unplugged while previewing: stop serving, radio off,
+// and deep-sleep until the next scheduled refresh (or 1 hour if
+// the last fetch failed, so a bad frame retries sooner).
+static void leavePreviewAndSleep() {
+  Serial.println("USB removed — leaving preview, deep sleeping");
+  webServer.stop();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  if (previewOk && time(nullptr) > 1700000000L) sleepUntilNextRefresh();
+  else sleepOnError();
+}
+
 // ---------------------------------------------------------------- main
 void setup() {
   Serial.begin(115200);
@@ -1391,7 +1477,7 @@ void setup() {
 #else
   delay(500);
 #endif
-  Serial.println("\ngarmin-epd starting");
+  Serial.println("\nintervals-epd starting");
 
   loadSettings();
   // No credentials stored yet -> setup mode: bring the AP up and
@@ -1402,7 +1488,10 @@ void setup() {
   // page, or the "Forget saved settings" button on the setup page.)
   setupMode = !hasCredentials();
 
-  previewEnabled = WEB_PREVIEW_ENABLED != 0 || setupMode;
+  usbPresentAtBoot = usbPresentAtBootCheck();
+  previewEnabled = setupMode ||
+      WEB_PREVIEW_MODE == WEB_PREVIEW_MODE_FORCE_PREVIEW ||
+      (WEB_PREVIEW_MODE == WEB_PREVIEW_MODE_AUTO && usbPresentAtBoot);
   // Without a panel attached, e-paper init can stall on the BUSY pin,
   // so in preview mode the panel is skipped unless explicitly wanted.
   epaperEnabled = !previewEnabled || WEB_PREVIEW_DRAW_EPAPER != 0;
@@ -1432,9 +1521,9 @@ void setup() {
   }
 
   if (setupMode) {
-    lastError = "No setup yet — join garmin-epd, open 192.168.4.1/setup";
+    lastError = "No setup yet — join intervals-epd, open 192.168.4.1/setup";
     Serial.println("No Wi-Fi/Worker credentials stored.");
-    Serial.println("Setup mode: join the garmin-epd network and open http://192.168.4.1/setup");
+    Serial.println("Setup mode: join the intervals-epd network and open http://192.168.4.1/setup");
     renderAll(false);
     Serial.println("Web setup running at http://192.168.4.1/setup — staying awake, no deep sleep.");
     return;  // loop() serves the web server
@@ -1471,6 +1560,20 @@ void setup() {
 void loop() {
   if (previewEnabled) {
     webServer.handleClient();
+    // AUTO mode: unplugging USB ends preview. Hysteresis plus
+    // consecutive low samples keep charger ripple / Wi-Fi dips
+    // from bouncing the device into sleep.
+    if (!setupMode && WEB_PREVIEW_MODE == WEB_PREVIEW_MODE_AUTO &&
+        millis() - lastUsbSenseCheckMs >= USB_SENSE_POLL_MS) {
+      lastUsbSenseCheckMs = millis();
+      int mv = readUsbSenseVccMv();
+      if (mv >= 0 && mv < USB_SENSE_EXIT_MV) {
+        if (++usbLowSamples >= USB_SENSE_EXIT_SAMPLES)
+          leavePreviewAndSleep();  // does not return
+      } else {
+        usbLowSamples = 0;
+      }
+    }
     if (rebootPending && millis() >= rebootAt) {
       delay(100);
       ESP.restart();

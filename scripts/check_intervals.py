@@ -136,7 +136,7 @@ def main():
         )
 
     print("\nIf those numbers look right, set the same key as the "
-          "INTERVALS_API_KEY secret on the garmin-proxy Worker.")
+          "INTERVALS_API_KEY secret on the intervals-epd-relay Worker.")
     return 0
 
 
